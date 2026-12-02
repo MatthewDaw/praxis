@@ -40,7 +40,10 @@ DEFAULTS = {
     "unit_prefix": "audit-run",
     "max_attempts": 2,                 # ordinary repair attempts per case before it is failing
     "final_pass_attempts": 2,          # attempts for a failure the final pass found
-    "cannot_reproduce": "close",       # "close": CNR closes the case as passed at once; "recheck": always browser-recheck first
+    "cannot_reproduce": "close",       # "close": a no-change claim WITH verbatim-replay evidence closes as passed; "recheck": always browser-recheck first
+    # Verification guard (incident-ledger rows 120-121): the done pass reopens every unsettled case into the next sweep;
+    # a case reopened `reopen_max` times goes hands-on; past `give_up_after` the guard only reports it (ALERT).
+    "guard": {"reopen_max": 2, "give_up_after": 4},
     "writers": {"max": 6, "floor_mb": 3500, "per_writer_mb": 1500, "starts_per_wake": 2},
     "hands_on_stale_s": 1800,
     # Automatic hands-on turn (incident-ledger row 116): no coordinator heartbeat `after_s` after a case went hands-on
@@ -109,6 +112,22 @@ def failure_sig(note) -> str | None:
     text = re.sub(r"^final pass failure \(repair attempt \d+ of \d+\):\s*", "", text, flags=re.I)
     text = re.sub(r"[0-9a-f]{7,40}|\d+", "#", text.lower())
     return re.sub(r"\s+", " ", text)[:140].strip() or None
+
+
+# A writer that ran out of time or gave up is a spent attempt, never "could not reproduce" (incident-ledger row 120).
+GAVE_UP = re.compile(r"not repaired|\bincomplete\b|budget (?:ran out|was exhausted|exhausted|used up)|(?:time|turn|minute) budget|"
+                     r"ran out of (?:time|budget|the)|out of (?:the )?(?:\d+-minute )?(?:time|budget)|within the (?:\d+-minute |turn |time )?budget|"
+                     r"gave up|giving up|\bblocked\b|timed out|could not (?:finish|complete)|did not (?:finish|complete)|not (?:yet )?verified|"
+                     r"stopped (?:before|without)", re.I)
+GAVE_UP_NOTE = "writer gave up or ran out of time (not a could-not-reproduce); retried"
+
+
+def gave_up(text) -> bool:
+    return bool(GAVE_UP.search(str(text or "")))
+
+
+def split_root(case: str) -> str | None:
+    return case.split("--s")[0] if "--s" in case else None
 
 
 def _norm(text) -> str:
@@ -365,11 +384,20 @@ class Pipeline:
             self.ask_owner(case, f"{choice['question']} Recommendation: {choice['recommendation']}", "product-choice claim")
             return "needs-design"
         if no_change:
+            summary = str(result.get("summary") or "")
+            if gave_up(summary):
+                # Ran out of time or gave up: a spent attempt with a CONSTANT note, so two give-ups are "the same failure
+                # twice" for converge_gate (hands-on), never a pass (row 120)
+                lease.update(gave_up_summary=summary[:400])
+                self.save_lease(case, lease)
+                self.charge(case, GAVE_UP_NOTE)
+                return "not-submitted"
             in_loop = lease.get("converge") or lease.get("final_pass") or lease.get("owner_hands_on")
-            if self.cfg["cannot_reproduce"] == "close" and not in_loop and not lease.get("no_change_routed"):
-                self.close_cannot_reproduce(case, result.get("summary") or "writer could not reproduce")
+            replayed = self.verify_first(result, turn_dir, self.handoff(case)) is None
+            if self.cfg["cannot_reproduce"] == "close" and replayed and not in_loop and not lease.get("no_change_routed"):
+                self.close_cannot_reproduce(case, summary or "writer could not reproduce", replay_verified=True)
                 return "cannot-reproduce-closed"
-            self.route_no_change(case, result.get("summary") or "no product change")
+            self.route_no_change(case, summary or "no product change")
             return "routed-to-recheck"
         if lease.get("converge") or lease.get("final_pass") or self.cfg.get("verify_first_always", True):
             why = self.verify_first(result, turn_dir, self.handoff(case))
@@ -409,12 +437,16 @@ class Pipeline:
                         f"({n}x, not charged): {why[:160]}\n")
         return "refunded"
 
-    def close_cannot_reproduce(self, case: str, why: str) -> None:
-        """Owner rule: could not reproduce = passed. No recheck, no attempt charged, not on the owner list."""
+    def close_cannot_reproduce(self, case: str, why: str, replay_verified: bool = False) -> None:
+        """Could not reproduce = passed, no attempt charged, ONLY for an explicit no-change claim backed by verbatim-replay
+        evidence (replay_verified: verify_first passed on the writer's result). Without it the case goes to a browser
+        recheck on the tip instead (route_no_change): no path closes a case blind (row 120)."""
+        if not replay_verified:
+            return self.route_no_change(case, f"could-not-reproduce without verbatim-replay evidence: {why}"[:300])
         lease = self.lease(case)
         lease.update(state="landed", closed_cannot_reproduce=now(), last_note=f"closed: could not reproduce ({why})"[:200])
         self.save_lease(case, lease)
-        self.set_recheck(case, state=CNR, closed_ts=now(), reason=str(why)[:300])
+        self.set_recheck(case, state=CNR, closed_ts=now(), reason=str(why)[:300], replay_verified=now())
         self.decide(case, CNR, reasons=[str(why)[:300]])
 
     def route_no_change(self, case: str, why: str) -> None:
@@ -731,9 +763,11 @@ class Pipeline:
             wj(self.final_file, fr)
             cs = self.recheck()["cases"].get(case, {})
             if cs.get("state") in ("landed", "rechecking"):
-                self.set_recheck(case, state="repaired" if not cs.get("kind") in ("no-change", "triage") else CNR,
-                                 recheck_verdict=f"passed in final-pass sweep {fr.get('round')}", recheck_tip=tip)
-                if cs.get("kind") in ("no-change", "triage"):
+                no_change = cs.get("kind") in ("no-change", "triage") or cs.get("reopened_from") == CNR
+                self.set_recheck(case, state="repaired" if not no_change else CNR,
+                                 recheck_verdict=f"passed in final-pass sweep {fr.get('round')}", recheck_tip=tip,
+                                 **({"browser_verified": f"passed in final-pass sweep {fr.get('round')} on {tip[:12]}"} if no_change else {}))
+                if no_change:
                     lease = self.lease(case)
                     lease.update(state="landed", closed_cannot_reproduce=now())
                     self.save_lease(case, lease)
@@ -834,7 +868,7 @@ class Pipeline:
             self.set_recheck(case, state="failed-after-repair", note=note)
         else:
             lease.update(state="new", last_note=note)
-            self.set_recheck(case, state="requeued", note=note)
+            self.set_recheck(case, state="requeued", note=note, reopened_from=None)   # a repair follows: a later pass is "repaired"
         self.save_lease(case, lease)
         hand = self.handoff(case)
         if result:
@@ -852,7 +886,7 @@ class Pipeline:
         wj(self.held_file, {})
         fr.update(phase="fix", fix_started_ts=now())
         ids = list(fr.get("run_cases") or []) + list(fr.get("run_neighbors") or [])
-        fr.setdefault("rounds", []).append({"round": fr.get("round"), "tip": fr.get("tip"), "checks": len(ids),
+        fr.setdefault("rounds", []).append({"round": fr.get("round"), "tip": fr.get("tip"), "frozen_ts": fr.get("frozen_ts"), "checks": len(ids),
                                             "released": len(held), "ended": now()})
         wj(self.final_file, fr)
         for case, entry in sorted(held.items()):
@@ -918,9 +952,124 @@ class Pipeline:
         return checker_rules(self.cfg.get("speed_targets"))
 
     # ---- completion ---------------------------------------------------------------------------------
+    # Verification guard (incident-ledger rows 120-121). A case is settled ONLY by a browser pass (a final-pass sweep or a
+    # normal recheck; a split-off part through a parent pass on a build frozen after the part's fix landed), an owner
+    # decision (needs-design, owner_accepted), or an explicit no-change claim with verbatim-replay evidence. Everything
+    # else is unclean; the done pass reopens it into the next sweep instead of closing over it.
+    def pass_build_ts(self, case: str, fr: dict, st: dict) -> float:
+        """When the build case last passed on in the browser was frozen (0 = never passed)."""
+        p = (fr.get("passed") or {}).get(case)
+        if p:
+            r = next((x for x in fr.get("rounds") or [] if x.get("round") == p.get("round") and p.get("round") is not None), None)
+            return float((r or {}).get("frozen_ts") or (fr.get("frozen_ts") if p.get("round") == fr.get("round") else 0) or p.get("ts") or 1)
+        cs = st["cases"].get(case, {})
+        if str(cs.get("recheck_verdict") or "").startswith("passed"):
+            return float(cs.get("recheck_started") or cs.get("rechecked_ts") or 1)
+        return 0.0
+
+    def browser_verified(self, case: str, fr: dict, st: dict) -> str | None:
+        cs = st["cases"].get(case, {})
+        if case in (fr.get("passed") or {}):
+            return "passed in a final-pass sweep"
+        if cs.get("replay_verified") or cs.get("browser_verified"):
+            return "verbatim-replay or browser evidence"
+        if cs.get("owner_accepted") or cs.get("state") == "owner_accepted":
+            return "owner decision"
+        if cs.get("state") == CNR:
+            return None
+        root = cs.get("parent") or split_root(case)
+        if cs.get("state") == "covered-by-parent":
+            t = self.pass_build_ts(root, fr, st) if root else 0
+            return f"parent {root} passed on a build containing its fix" if t and t >= float(cs.get("landed_ts") or 0) else None
+        if cs.get("state") == "repaired" and str(cs.get("recheck_verdict") or "").startswith("passed"):
+            return "browser recheck passed"
+        return None
+
+    def unclean_reason(self, case: str, fr: dict, st: dict, leases: dict, held: dict) -> str | None:
+        """None when the case is settled (or live: the live/gate/held blockers report it), else why the run may not close."""
+        cs, lease = st["cases"].get(case, {}), leases.get(case, {})
+        state, lst = cs.get("state"), lease.get("state")
+        if lst in ACTIVE or case in held or (self.candidates / f"{case}.json").exists():
+            return None
+        if lst == "needs-design" or case in (fr.get("passed") or {}):
+            return None
+        if case in (fr.get("unverifiable") or {}) or state in ("unverifiable", "recheck-inconclusive"):
+            return "unverifiable"
+        if state == "failed-after-repair":
+            return "still failing"
+        if lst in ("failing", "exhausted", "unrepaired"):
+            return "exhausted"
+        if state in ("landed", "rechecking", "requeued"):
+            return "awaiting the next sweep"
+        if state is None:
+            return "landed without a browser check" if lst == "landed" else None
+        if self.browser_verified(case, fr, st):
+            return None
+        if state == CNR:
+            return "closed as could-not-reproduce without browser or replay evidence"
+        if state == "covered-by-parent":
+            return "covered by a parent that has not passed since its fix landed"
+        return "repaired but not browser-verified"
+
+    def unclean_cases(self) -> dict:
+        fr, st, leases, held = self.final(), self.recheck(), self.all_leases(), rj(self.held_file, {})
+        out = {}
+        for case in sorted(set(st["cases"]) | set(leases)):
+            why = self.unclean_reason(case, fr, st, leases, held)
+            if why:
+                out[case] = why
+        return out
+
+    def reopen_unclean(self) -> dict:
+        """Done pass with unclean cases: each goes back to 'landed, awaiting the next sweep' (lease final_pass + converge:
+        no cap, verify first, the same failure twice -> hands-on) and the pass returns to its fix phase, so the next sweep
+        starts by itself. A case already reopened guard.reopen_max times goes hands-on; past guard.give_up_after the guard
+        only reports it (ALERT). Returns {case: why}."""
+        fr = self.final()
+        if fr.get("mode") != "rounds" or fr.get("phase") != "done":
+            return {}
+        bad = self.unclean_cases()
+        g, acted, stuck = self.cfg["guard"], [], []
+        for case, why in bad.items():
+            cs = self.recheck()["cases"].get(case, {})
+            n = int(cs.get("guard_reopens") or 0)
+            if n >= int(g["give_up_after"]):
+                stuck.append(case)
+                continue
+            history = list(cs.get("pre_guard_reopen") or []) + [{"ts": now(), "why": why, "state": cs.get("state")}]
+            lease = self.lease(case)
+            lease.update(final_pass=True, converge=True)
+            self.save_lease(case, lease)
+            if n >= int(g["reopen_max"]):
+                self.set_recheck(case, state="requeued", guard_reopens=n + 1, pre_guard_reopen=history)
+                self.escalate_hands_on(case, f"verification guard: {why} after {n} reopens")
+            else:
+                self.set_recheck(case, state="landed", kind="guard-reopen", landed_ts=now(), guard_reopens=n + 1,
+                                 reopened_from=cs.get("state"), pre_guard_reopen=history)
+                lease = self.lease(case)
+                lease.update(state="landed", landed=now(), last_note=f"verification guard: {why}; awaiting the next sweep"[:200])
+                self.save_lease(case, lease)
+            acted.append(case)
+        if stuck:
+            with (self.sh / "ALERT").open("a") as f:
+                f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} wire=verification-guard {len(stuck)} case(s) still unclean after "
+                        f"{g['give_up_after']} reopens: {', '.join(stuck[:10])}\n")
+        if acted:
+            tracked = rj(self.tracked, {})
+            tracked["cases"] = sorted(set(tracked.get("cases") or []) | set(acted))
+            wj(self.tracked, tracked)
+            fr = self.final()
+            for case in acted:
+                (fr.get("unverifiable") or {}).pop(case, None)
+            fr.setdefault("reopened", []).append({"ts": now(), "why": "verification guard", "cases": acted})
+            fr.update(phase="fix", fix_started_ts=now())
+            wj(self.final_file, fr)
+            self.decide("-", "verification-guard-reopen", reasons=[f"{len(acted)} unclean case(s) back into the pass"], cases=acted)
+        return bad
+
     def completion_blockers(self) -> list[str]:
-        """Why the run may NOT close. Empty = every tracked case is passed (on some build), closed (could not reproduce)
-        or an owner question, the final pass is done, and nothing is live, at the gate, held or awaiting a recheck."""
+        """Why the run may NOT close. Empty = the final pass is done, nothing is live, at the gate, held or awaiting a
+        recheck, every tracked case is passed, closed WITH evidence or an owner question, and no case at all is unclean."""
         fr, st, leases, held = self.final(), self.recheck(), self.all_leases(), rj(self.held_file, {})
         out = []
         if fr.get("phase") != "done":
@@ -937,24 +1086,48 @@ class Pipeline:
             out.append("landed repairs await a browser recheck")
         for case in rj(self.tracked, {}).get("cases") or []:
             status = self.case_status(case, fr, st["cases"].get(case, {}), leases.get(case, {}), held)
-            root = case.split("--s")[0]
-            if status not in SETTLED_OK and root != case and st["cases"].get(case, {}).get("state") == "covered-by-parent":
-                status = self.case_status(root, fr, st["cases"].get(root, {}), leases.get(root, {}), held)
+            if status == "closed" and not self.browser_verified(case, fr, st):
+                status = "closed without browser or replay evidence"
+            if status not in SETTLED_OK and st["cases"].get(case, {}).get("state") == "covered-by-parent" and self.browser_verified(case, fr, st):
+                status = "passed"
             if status not in SETTLED_OK:
                 out.append(f"{case} is {status}")
+        groups: dict[str, list[str]] = {}
+        for case, why in self.unclean_cases().items():
+            groups.setdefault(why, []).append(case)
+        out += [f"{why} ({len(v)}): {', '.join(v[:8])}" for why, v in sorted(groups.items())]
         return out
 
     def complete_check(self, stop_hook=None) -> bool:
-        """Write run-complete.json and stop the repair timer ONLY when completion_blockers() is empty."""
+        """Write run-complete.json and stop the repair timer ONLY when completion_blockers() is empty. A done pass that is
+        blocked by unclean cases reopens them (reopen_unclean) instead of idling."""
         blockers = self.completion_blockers()
         wj(self.blockers_file, {"ts": now(), "blockers": blockers})
         if blockers:
+            if self.final().get("phase") == "done":
+                self.reopen_unclean()
             return False
         wj(self.complete_file, {"ts": now(), "run": self.cfg["run"]})
         (self.sh / "FINAL-SUMMARY.md").write_text(self.final_summary_md())
         if stop_hook:
             stop_hook()
         return True
+
+    def refresh_repair_fixtures(self, run=None) -> str | None:
+        """Writer drivers call this before every writer or hands-on turn. The repair (verification) stack is reused for
+        hours, so a fixture-kit change never reached it (row 122): `<repair_stack.cmd> fixtures <lane>` re-provisions it in
+        place when its fixture fingerprint changed (lane-stack.sh; a no-op otherwise). Returns the failure, or None."""
+        rs = self.cfg.get("repair_stack") or {}
+        if not rs.get("cmd") or rs.get("lane") is None:
+            return None
+        import subprocess
+        r = (run or subprocess.run)([*rs["cmd"], "fixtures", str(rs["lane"])], capture_output=True, text=True, cwd=self.root)
+        if r.returncode:
+            why = f"repair stack fixture refresh failed: {(r.stdout + r.stderr)[-200:]}"
+            with (self.sh / "ALERT").open("a") as f:
+                f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} wire=repair-stack {why}\n")
+            return why
+        return None
 
     # ---- owner-facing reporting -------------------------------------------------------------------
     def counts(self) -> dict:
@@ -988,7 +1161,7 @@ class Pipeline:
         groups: dict[str, list[str]] = {}
         for case in sorted(set(leases) | set(st["cases"]) | set(fr.get("passed") or {})):
             groups.setdefault(self.case_status(case, fr, st["cases"].get(case, {}), leases.get(case, {}), held), []).append(case)
-        title = {"passed": "Passed (build it last passed on)", "closed": "Closed: could not reproduce (counted as passed)",
+        title = {"passed": "Passed (build it last passed on)", "closed": "Closed: could not reproduce (browser pass or verbatim-replay evidence)",
                  "needs-design": "Owner questions", "failing": "Still failing after their attempts",
                  "unverifiable": "Unverifiable (no verdict in two sweeps)"}
         out = [f"# {self.cfg['run']}: final summary", "", "## Final pass in rounds", ""]
@@ -1004,6 +1177,13 @@ class Pipeline:
         other = {k: v for k, v in groups.items() if k not in title}
         if other:
             out += ["", "## Not settled (should be empty at completion)", ""] + [f"- {k}: {', '.join(v)}" for k, v in sorted(other.items())]
+        unclean = self.unclean_cases()
+        counts: dict[str, int] = {}
+        for why in unclean.values():
+            counts[why] = counts.get(why, 0) + 1
+        out += ["", "## Verification guard (must be empty at completion)", ""] + (
+            [f"- {why}: {n}" for why, n in sorted(counts.items())] or ["- none: every case passed in the browser, is an owner decision, "
+                                                                        "or closed with browser or replay evidence"])
         out += ["", "## How to review", "", "Every decision is a line in shared/decisions.jsonl; every pipeline change is an ops-notes line with its undo."]
         return "\n".join(out) + "\n"
 
@@ -1015,6 +1195,7 @@ def main(argv=None) -> int:
     sub.add_parser("status")
     sub.add_parser("blockers")
     sub.add_parser("complete-check")
+    sub.add_parser("unclean", help="every case the verification guard would reopen, with why (read-only)")
     rel = sub.add_parser("release-hands-on")
     rel.add_argument("--dry-run", action="store_true")
     sub.add_parser("handson-plan", help="what the driver would do with each hands-on lease now (read-only)")
@@ -1038,6 +1219,8 @@ def main(argv=None) -> int:
         print("\n".join(p.status_lines()))
     elif args.cmd == "blockers":
         print(json.dumps(p.completion_blockers(), indent=1))
+    elif args.cmd == "unclean":
+        print(json.dumps(p.unclean_cases(), indent=1))
     elif args.cmd == "complete-check":
         print("complete" if p.complete_check() else "blocked: " + "; ".join(p.completion_blockers()))
     else:

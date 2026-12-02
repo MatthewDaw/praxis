@@ -984,11 +984,14 @@ class Gate:
         lease = self.p.lease(case)
         in_loop = lease.get("converge") or lease.get("final_pass") or lease.get("owner_hands_on")
         why = f"no product change; its tests pass on the landing tip {tip[:12]}"
-        if in_loop or self.p.cfg["cannot_reproduce"] == "recheck":
-            self.p.route_no_change(case, why)
+        # Row 120: passing tests on the tip are not a browser replay; only verbatim-replay evidence closes the case as passed
+        replayed = self.p.verify_first({"recheck_evidence": cand.get("recheck_evidence")}, cand.get("turn_dir") or self.p.root,
+                                       self.p.handoff(case)) is None
+        if in_loop or self.p.cfg["cannot_reproduce"] == "recheck" or not replayed:
+            self.p.route_no_change(case, why + ("" if replayed else "; no verbatim-replay evidence, so a browser recheck decides"))
             return self.decide(case, "recheck-without-change", [why], cand, facts, tip)
-        self.p.close_cannot_reproduce(case, why)
-        return self.decide(case, "landed-no-change", [why, "closed as passed: could not reproduce"], cand, facts, tip)
+        self.p.close_cannot_reproduce(case, why, replay_verified=True)
+        return self.decide(case, "landed-no-change", [why, "closed as passed: could not reproduce, with verbatim-replay evidence"], cand, facts, tip)
 
     # ---- slots --------------------------------------------------------------------------------------------
     def cand_packages(self, cand: dict) -> list[str]:

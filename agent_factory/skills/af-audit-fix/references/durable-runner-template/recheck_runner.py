@@ -126,8 +126,18 @@ class Runner:
         """What the checker replays: the inventory scenario as it reads NOW; the handoff's latest failing result only fills a
         field the scenario lacks. A corrected scenario must reach the next sweep (row 119): the failing result carries the
         wording it failed against, so preferring it re-runs the old steps and expected text forever."""
-        res = (self.p.handoff(case).get("case") or {}).get("result") or {}
-        sc = self.scenarios().get(case, {})
+        hand = self.p.handoff(case)
+        res = (hand.get("case") or {}).get("result") or {}
+        scen = self.scenarios()
+        sc = scen.get(case, {})
+        root = hand.get("parent") or core.split_root(case)
+        if not sc and root:
+            # A split-off part has no scenario of its own: its parent's scenario as it reads NOW, judged on the part's own
+            # item, so the sweep can verify it (row 121: parts were settled through a parent pass from BEFORE their fix)
+            sc = dict(scen.get(root) or {})
+            part = (hand.get("split_item") or {}).get("item")
+            if part and (sc.get("expected") or res.get("expected")):
+                sc["expected"] = f"{sc.get('expected') or res.get('expected')} This check is the split-off item '{part}' of {root}: judge it on that item."
         item = {"case": case, **{k: sc.get(k) or res.get(k) for k in ("role", "viewport", "route", "steps", "expected")}}
         steps = item["steps"] if isinstance(item["steps"], list) else [item["steps"]] if item["steps"] else []
         text = (HERE / self.cfg["checker_prompt"]).read_text()

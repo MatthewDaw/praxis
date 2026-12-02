@@ -16,6 +16,7 @@ owner question, and nothing is live. Code: `pipeline_core.py` (`start_sweep`, `r
 | A stalled check held a whole window; blocked verdicts counted as failures | Stall skip after 6 min, retried next sweep; second stall = unverifiable (ordinary cases only) |
 | The run was declared complete with 2 cases still "landed" (a pass not marked); later "complete" while 8 cases still needed work | `completion_blockers()` must be empty: final pass done, no live lease, no candidate, no held failure, no pending recheck, every tracked case settled. `run-complete.json` and the repair-timer stop happen only in `complete_check()`; the overseer timer stays enabled until then |
 | The run reopened after "complete" because cases were capped, not settled | Convergence rule (repair-loop.md): settle by pass, close, or owner question; never by cap |
+| The run closed over 306 unsettled cases: could-not-reproduce closures with no browser pass (24 had FAILED their last browser check), split-off parts and features settled with no browser check, exhausted, still failing and unverifiable cases (row 121) | Verification guard: `unclean_cases()` lists every case not settled by a browser pass, an owner decision or verbatim-replay evidence; `completion_blockers()` includes them; `complete_check()` on a done pass calls `reopen_unclean()` (cases back to the next sweep with final_pass+converge leases; `guard.reopen_max` reopens, then hands-on). A split-off part is covered only by a parent pass on a build frozen after its fix landed, and is checked on its parent's current scenario judged on its own item |
 
 ## Rounds in one picture
 
@@ -26,7 +27,8 @@ phase=fix (drained?) --yes--> start_sweep(tip): open cases + 1 neighbor/touched 
 end_sweep: release ALL held   phase=sweep: windows on every recheck stack; failures HELD; stalls skipped
    ^                              |
    +------ every check has a verdict or a skip
-start_sweep with nothing open -> phase=done -> complete_check() -> run-complete.json + FINAL-SUMMARY.md
+start_sweep with nothing open -> phase=done -> complete_check() -> unclean? reopen_unclean() -> phase=fix (next sweep)
+                                                               -> clean? run-complete.json + FINAL-SUMMARY.md
 ```
 
 A sweep hold (`shared/sweep-hold.json {"until", "why"}`) lets a shared root-cause fix land before the next sweep;

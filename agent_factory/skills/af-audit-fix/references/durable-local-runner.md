@@ -70,7 +70,7 @@ turn killed a workflow after 10 minutes; Tailscale drops killed held ssh jobs; a
 
 | File | Role |
 |---|---|
-| `pipeline_core.py` | The decision rules: attempts and the convergence rule, cannot-reproduce, no-change routing, verify-first, gate mechanical rules, hands-on leases, writer count by memory, triage, final pass in rounds, completion guard, status lines, final summary. automatic hands-on turns (`handson_tick`, row 116). `status`, `blockers`, `complete-check`, `release-hands-on`, `handson-plan` CLI |
+| `pipeline_core.py` | The decision rules: attempts and the convergence rule, cannot-reproduce, no-change routing, verify-first, gate mechanical rules, hands-on leases, writer count by memory, triage, final pass in rounds, completion guard, status lines, final summary. automatic hands-on turns (`handson_tick`, row 116), the verification guard (`unclean_cases`, `reopen_unclean`, rows 120-121), `refresh_repair_fixtures` (row 122). `status`, `blockers`, `unclean`, `complete-check`, `release-hands-on`, `handson-plan` CLI |
 | `watchdog_wires.py` | One watchdog pass (timer, every 30 s): guard heartbeat, timer-down, disk (Linux AND the Windows host drive), hands-on-stale, crash-loop, tip-health, no-progress; starts the overseer under rate limits |
 | `watchdog-guard.sh` | Independent second layer: restarts the watchdog when its heartbeat is stale; restores an unparsable watchdog from backup |
 | `memguard.py` | Memory guard: below the floor, kill the largest child of a repair turn or gate check (never a unit's main process) |

@@ -4,6 +4,8 @@
   "max_attempts": 2,
   "final_pass_attempts": 2,
   "cannot_reproduce": "close",
+  "guard": {"reopen_max": 2, "give_up_after": 4},
+  "repair_stack": {"cmd": ["bin/lane-stack.sh"], "lane": 4},
   "verify_first_always": true,
   "writers": {"max": 6, "floor_mb": 3500, "per_writer_mb": 1500, "starts_per_wake": 2},
   "hands_on_stale_s": 1800,

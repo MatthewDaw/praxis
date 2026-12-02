@@ -29,7 +29,8 @@ VERIFY external signals → FINISH. Do not place authored check lists on tickets
 | 4. Final pass in rounds, close | [final-pass-and-close.md](references/final-pass-and-close.md) | `completion_blockers()` empty; ledger `advance` with `open_work: []` |
 
 Repair and verification start as soon as discovery finds the first failure and run in parallel with it. Rules
-that hold everywhere: could not reproduce = passed; two test-only failures or the same failure twice go to a
+that hold everywhere: could not reproduce = passed ONLY with verbatim-replay or browser evidence (a writer that ran
+out of time or gave up is a spent attempt, never a pass); two test-only failures or the same failure twice go to a
 hands-on repair, never a silent cap, and only an explicit product-choice claim with a recommendation reaches the
 owner; an owner ruling that an expectation does not apply closes the case as `owner_accepted` (passed by decision); writers verify in a real browser before submitting; owner decisions go into `owner-rules.md`, which
 both writer and reviewer prompts carry; never wait for the owner on pipeline breakage. Every problem past runs hit,

@@ -111,13 +111,30 @@ def sc_attempt_caps(e):
 
 
 def sc_cannot_reproduce_closes(e):
+    """Row 120: could-not-reproduce closes as passed ONLY with verbatim-replay evidence; without it the case goes to a
+    browser recheck on the tip; a writer that ran out of time or gave up is a spent attempt, and two give-ups go hands-on."""
     p = e.pipeline()
     e.lease(p, "C")
     route = p.on_writer_result("C", {"changed_files": [], "summary": "tried the steps twice; it saves"}, e.tmp)
-    check(route == "cannot-reproduce-closed", f"CNR closes at once, got {route}")
-    check(p.lease("C").get("attempts") == 0, "no attempt charged")
-    check(p.recheck()["cases"]["C"]["state"] == e.core.CNR, "recheck-state says closed")
-    check(p.case_status("C", {}, p.recheck()["cases"]["C"], p.lease("C"), {}) == "closed", "counted as closed (passed)")
+    check(route == "routed-to-recheck" and p.recheck()["cases"]["C"]["state"] == "landed", f"a claim without replay evidence closed: {route}")
+    shot = e.tmp / "replay.png"
+    shot.write_bytes(b"png")
+    e.lease(p, "D")
+    ev = {"role": "admin", "steps": ["open /teams"], "expected": "Team saves", "passed": True, "evidence": [str(shot)]}
+    route = p.on_writer_result("D", {"changed_files": [], "summary": "replayed verbatim; it saves", "recheck_evidence": ev}, e.tmp)
+    check(route == "cannot-reproduce-closed", f"a replayed no-change claim closes, got {route}")
+    check(p.lease("D").get("attempts") == 0 and p.recheck()["cases"]["D"].get("replay_verified"), "no attempt charged; evidence recorded")
+    check(p.case_status("D", {}, p.recheck()["cases"]["D"], p.lease("D"), {}) == "closed", "counted as closed (passed)")
+    e.lease(p, "E", converge=True)
+    for text in ("NOT REPAIRED: 9-minute budget exhausted during diagnosis; no product or test change made.",
+                 "INCOMPLETE - time budget ran out before reproduction. I did NOT reproduce the 422"):
+        check(p.converge_gate("E") is None, "go ahead before the repeat")
+        route = p.on_writer_result("E", {"changed_files": [], "summary": text, "recheck_evidence": ev}, e.tmp)
+        check(route == "not-submitted" and p.recheck()["cases"].get("E", {}).get("state") != e.core.CNR, f"a give-up closed or routed: {route}")
+    q = p.converge_gate("E")
+    check(q and q.startswith("hands-on") and p.lease("E")["owner_hands_on"], f"two give-ups did not go hands-on: {q}")
+    p.close_cannot_reproduce("F", "direct call")
+    check(p.recheck()["cases"]["F"]["state"] == "landed", "close_cannot_reproduce closed without evidence")
 
 
 def sc_no_change_in_loop_goes_to_recheck(e):
@@ -464,13 +481,65 @@ def sc_completion_guard(e):
     fr.update(phase="done", passed={"G1": {"build": "t"}})
     e.core.wj(p.final_file, fr)
     p.save_lease("G2", {"state": "needs-design"})
-    p.set_recheck("G3--s1", state="covered-by-parent")
+    p.set_recheck("G3--s1", state="covered-by-parent", landed_ts=5.0)
     check(any("G3--s1" in b for b in p.completion_blockers()), "split part open while its parent is not settled")
     p.set_recheck("G3", state=e.core.CNR)
+    check(any("G3" in b and "could-not-reproduce" in b for b in p.completion_blockers()), "a CNR without evidence settles nothing")
+    p.set_recheck("G3", state=e.core.CNR, replay_verified=1.0)
+    check(any("G3--s1" in b for b in p.completion_blockers()), "a part is covered only by a parent PASS on a build with its fix")
+    fr = p.final()
+    fr.update(passed={**fr["passed"], "G3": {"build": "t", "round": 1}}, rounds=[{"round": 1, "frozen_ts": 10.0}])
+    e.core.wj(p.final_file, fr)
     check(p.completion_blockers() == [], f"settled: {p.completion_blockers()}")
     stopped = []
     check(p.complete_check(lambda: stopped.append(1)), "complete")
     check(p.complete_file.exists() and stopped and (p.sh / "FINAL-SUMMARY.md").exists(), "run-complete, summary and stop hook")
+
+
+def sc_verification_guard_reopens(e):
+    """Row 121: the run closed over cases awaiting a sweep, repaired without a browser check, split parts 'covered' by a
+    parent that passed BEFORE their fix landed, exhausted, still failing and unverifiable. The guard reports every one;
+    a done pass reopens them into the next sweep (fix phase, then a sweep that takes them, scenario or not); a reopened
+    could-not-reproduce that passes is a genuine one; a case reopened guard.reopen_max times goes hands-on."""
+    p = e.pipeline()
+    p.start_final_pass(["A", "N"])
+    fr = p.final()
+    fr.update(phase="done", round=2, passed={"A": {"build": "t1", "round": 1}}, rounds=[{"round": 1, "frozen_ts": 100.0}],
+              unverifiable={"U": {"why": "no verdict in 2 sweeps"}})
+    e.core.wj(p.final_file, fr)
+    e.lease(p, "A", state="landed")
+    e.lease(p, "A--s1", state="landed")
+    p.set_recheck("A--s1", state="covered-by-parent", landed_ts=500.0)   # landed AFTER the parent's sweep froze
+    e.lease(p, "FEAT-1", state="landed")
+    p.set_recheck("FEAT-1", state="repaired", recheck_verdict="not rechecked: feature landed through the gate")
+    e.lease(p, "N", state="landed")
+    p.set_recheck("N", state=e.core.CNR, reason="Not repaired within the 9-minute budget")
+    e.lease(p, "X", state="failing", attempts=2)
+    e.lease(p, "U", state="landed")
+    p.set_recheck("U", state="unverifiable")
+    bad = p.unclean_cases()
+    want = {"A--s1": "covered", "FEAT-1": "not browser-verified", "N": "could-not-reproduce", "X": "exhausted", "U": "unverifiable"}
+    for case, word in want.items():
+        check(word in str(bad.get(case)), f"{case} not unclean ({word}): {bad.get(case)}")
+    check("A" not in bad, "a passed case reported unclean")
+    check(not p.complete_check() and not p.complete_file.exists(), "completed over unclean cases")
+    fr = p.final()
+    check(fr["phase"] == "fix" and "U" not in fr.get("unverifiable", {}), f"the done pass did not reopen: {fr['phase']}")
+    for case in want:
+        check(p.recheck()["cases"][case]["state"] == "landed" and p.lease(case)["final_pass"] and p.lease(case)["converge"],
+              f"{case} not back in the sweep")
+    fr = p.rounds_advance("t2")
+    check(fr["phase"] == "sweep" and set(want) <= set(fr["run_cases"]), f"reopened cases not swept: {fr.get('run_cases')}")
+    p.record_verdict("N", "passed", "t2")
+    check(p.recheck()["cases"]["N"]["state"] == e.core.CNR and p.browser_verified("N", p.final(), p.recheck()),
+          "a reopened could-not-reproduce that passed is not genuine")
+    fr = p.final()
+    fr.update(phase="done")
+    e.core.wj(p.final_file, fr)
+    p.set_recheck("X", state="failed-after-repair", guard_reopens=p.cfg["guard"]["reopen_max"])
+    p.save_lease("X", {**p.lease("X"), "state": "failing"})
+    p.reopen_unclean()
+    check(p.lease("X").get("owner_hands_on") and p.lease("X")["state"] == "new", f"repeat reopen did not go hands-on: {p.lease('X')}")
 
 
 def sc_crash_loop(e):
@@ -604,7 +673,7 @@ SCENARIOS = [sc_convergence_stop, sc_attempt_caps, sc_cannot_reproduce_closes, s
              sc_converge_stall_never_unverifiable, sc_hands_on_stale_release, sc_writers_by_memory, sc_triage,
              sc_completion_guard, sc_crash_loop, sc_no_progress, sc_overseer_limits, sc_disk_wire, sc_tsc_slot,
              sc_hands_on_auto_dispatch, sc_hands_on_auto_stale_retry_then_park, sc_hands_on_fix_phase_cap,
-             sc_prompts_render, sc_writer_crash_before_turn_refunded]
+             sc_prompts_render, sc_writer_crash_before_turn_refunded, sc_verification_guard_reopens]
 # The reusable gate, recheck runner, lane stack, fixture kit and supervision scripts, each against a fake project.
 _kit = load(HERE, "replay_kit_scenarios")
 SCENARIOS += _kit.SCENARIOS

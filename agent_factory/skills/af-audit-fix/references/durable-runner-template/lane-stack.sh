@@ -1,5 +1,5 @@
 #!/bin/bash
-# lane-stack.sh start|health|stop|status|origin LANE [TIP]
+# lane-stack.sh start|health|stop|status|origin|fixtures LANE [TIP]
 # One lane's DISPOSABLE app stack (own database, API, web, ports, sinks), config-driven. The project supplies the
 # hooks in $STACK_HOOKS (default $AUDIT_RUNNER_ROOT/stack-hooks.sh; see stack-hooks.example.sh):
 #   stack_checkout   put the code at $TIP into $LANE_DIR/target (default: a detached git worktree of $STACK_REPO)
@@ -13,8 +13,11 @@
 # stopped by PID from state/pids, never by pattern (pattern kills hit other agents' work; row 50).
 # Ports: $STACK_BASE_PORT + LANE * $STACK_PORTS_PER_LANE + offset (web 0, api 1, db 2, worker 3, extra 4..).
 # Exit 0 = done. `start` is idempotent: a healthy stack already at TIP is left alone.
+# `fixtures` (row 122): re-provision a HEALTHY stack in place when $STACK_FIXTURE_FILES changed (a no-op otherwise). Writer
+# drivers run it before every writer turn (Pipeline.refresh_repair_fixtures), because the repair stack serves a writer's
+# worktree for hours and is never `start`ed again, so a new seed never reached it.
 set -euo pipefail
-CMD=${1:?usage: lane-stack.sh start|health|stop|status|origin LANE [TIP]}; LANE=${2:?lane}; TIP=${3:-}
+CMD=${1:?usage: lane-stack.sh start|health|stop|status|origin|fixtures LANE [TIP]}; LANE=${2:?lane}; TIP=${3:-}
 ROOT=${AUDIT_RUNNER_ROOT:?set AUDIT_RUNNER_ROOT}
 STACK_HOOKS=${STACK_HOOKS:-$ROOT/stack-hooks.sh}
 STACK_REPO=${STACK_REPO:-$ROOT/repo.git}
@@ -85,6 +88,12 @@ case $CMD in
   health) healthy ;;
   stop)
     kill_pids; stack_teardown; rm -f "$LANE_DIR/state/stack-ready"; log "stopped" ;;
+  fixtures)
+    healthy || { log "fixtures: lane is not healthy; nothing to refresh"; exit 1; }
+    if fixtures_current; then exit 0; fi
+    TIP=${TIP:-$(cat "$LANE_DIR/state/build")}
+    stack_provision || { log "fixture re-provisioning failed"; exit 1; }
+    fixture_fingerprint > "$LANE_DIR/state/fixtures"; log "fixtures changed: re-provisioned in place" ;;
   start)
     [ -n "$TIP" ] || { log "start needs a TIP"; exit 2; }
     if healthy; then

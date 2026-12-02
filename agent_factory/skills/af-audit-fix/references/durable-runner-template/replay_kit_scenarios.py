@@ -246,8 +246,12 @@ def sc_gate_no_change_routes(e):
     fp = e.fake()
     _, g = gate(e, fp)
     passing = {"apps/web/src/team.test.js": FIX["apps/web/src/team.test.js"].replace("save = 'ok'", "save")}
+    fp.candidate(e.core, "N0", {"apps/web/src/n0.test.js": 'test("z", "src/team.js", "save")\n'}, no_change_proof={"items": ["passes on the tip"]},
+                 evidence=False)
+    check(g.land_one("N0") == "recheck-without-change", "row 120: no verbatim-replay evidence -> a browser recheck decides")
+    check(e.core.Pipeline(fp.root).recheck()["cases"]["N0"]["state"] == "landed", "not closed without replay evidence")
     fp.candidate(e.core, "N1", passing, no_change_proof={"items": ["passes on the tip"]})
-    check(g.land_one("N1") == "landed-no-change", "outside the loop: closed as passed")
+    check(g.land_one("N1") == "landed-no-change", "outside the loop, with replay evidence: closed as passed")
     check(e.core.Pipeline(fp.root).recheck()["cases"]["N1"]["state"] == e.core.CNR, "closed: could not reproduce")
     fp.candidate(e.core, "N2", {"apps/web/src/extra.test.js": 'test("x", "src/team.js", "save")\n'},
                  no_change_proof={"items": [1]}, lease={"converge": True})
@@ -502,6 +506,24 @@ def sc_sweep_sees_current_scenario_and_fixtures(e):
         check((fp.root / "lanes/3/state/pids").read_text() == pid and run("health", "3", fp.pin).returncode == 0,
               "re-provisioning restarted the stack")
         check("already serving" in run("start", "3", fp.pin).stderr and count() == 2, "after re-provisioning the lane is current")
+        # Row 122: the repair stack is never `start`ed again while writers use it; `fixtures` refreshes a healthy lane in place
+        check(run("fixtures", "3").returncode == 0 and count() == 2, "unchanged fixtures: `fixtures` is a no-op")
+        (fp.root / "fixtures.json").write_text('{"seed": 2}')
+        out = run("fixtures", "3")
+        check(out.returncode == 0 and count() == 3 and (fp.root / "lanes/3/state/pids").read_text() == pid,
+              f"`fixtures` did not re-provision the healthy lane in place: {out.stderr[-300:]}")
+        calls = []
+        p.cfg["repair_stack"] = {"cmd": ["bin/lane-stack.sh"], "lane": 3}
+        ok = lambda *a, **k: (calls.append(a[0]), subprocess.CompletedProcess(a[0], 0, "", ""))[1]
+        check(p.refresh_repair_fixtures(run=ok) is None and calls == [["bin/lane-stack.sh", "fixtures", "3"]], f"writer start does not refresh: {calls}")
+        bad = lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "provision failed")
+        check("failed" in (p.refresh_repair_fixtures(run=bad) or "") and "repair-stack" in (p.sh / "ALERT").read_text(), "a failed refresh is silent")
+        # Row 121: a split-off part with no scenario is checked on its parent's CURRENT scenario, judged on its own item
+        landed(e, p, "A--s2")
+        e.core.wj(p.handoffs / "A--s2.json", {**p.handoff("A--s2"), "parent": "A", "split_item": {"item": "the save toast"}})
+        part = r.check_item("A--s2", fp.pin, 1, work, work)
+        check(part["steps"] == ["open /library"] and "corrected" in part["expected"] and "the save toast" in part["expected"],
+              f"a split-off part did not get its parent's current scenario: {part['expected']}")
     finally:
         fp.stop_lanes()
 
