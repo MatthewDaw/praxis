@@ -25,7 +25,11 @@ TERMINAL = {"passed", "failed", "blocked"}
 # How a frozen failure may settle besides a passing re-audit. cannot_reproduce counts as passed (a repair
 # that cannot reproduce the failure on the current build closes it); owner_question ends the case as a
 # concrete question for the owner and is reachable only through the convergence rule (the same failure twice).
-RESOLUTIONS = {"cannot_reproduce", "owner_question"}
+# owner_accepted closes the case as passed-by-decision: the owner ruled that the audit's expectation does not apply
+# (for example "reset links stay single-use; the two-tab step does not apply"); it carries the decision text and date
+# and is listed separately from real passes.
+RESOLUTIONS = {"cannot_reproduce", "owner_question", "owner_accepted"}
+DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 READINESS_STATES = {"ready", "missing"}
 INIT_CHUNK = 100
 _NOT_A_FAILURE = re.compile(r"refunded|usage limit|infrastructure|routed to a browser recheck|not charged", re.I)
@@ -49,7 +53,7 @@ def converged(failures: list) -> bool:
 
 
 def settlement(case: dict) -> str:
-    """passed | cannot_reproduce | owner_question | open for a frozen failure.
+    """passed | cannot_reproduce | owner_question | owner_accepted | open for a frozen failure.
 
     A pass carries across deployments: the latest recorded re-audit attempt decides, on whatever build it ran.
     A failure recorded after a resolution clears that resolution (see _record_change)."""
@@ -500,6 +504,8 @@ class Audit:
         cannot_reproduce: {"attempt": what the repair tried on which build} -- counts as passed.
         owner_question: {"question", "failures": [attempt failure notes]} -- only when the same failure
         occurred twice (convergence rule); the run then ends partial with the question listed.
+        owner_accepted: {"decision", "date": "YYYY-MM-DD"} -- the owner ruled the audit's expectation does not
+        apply; closes the case as passed-by-decision, listed separately from real passes.
         reopen: {"owner_answer"} -- clears the resolution so the case is repaired under the answer."""
         fact = self.one("run")
         run = fact["meta"]
@@ -516,8 +522,12 @@ class Audit:
             change = {"resolution": None, "resolution_history": history + [
                 {**meta["resolution"], "reopened_at": now, "owner_answer": resolution["owner_answer"]}]}
         else:
-            require(kind in RESOLUTIONS, "kind must be cannot_reproduce, owner_question or reopen")
-            if kind == "cannot_reproduce":
+            require(kind in RESOLUTIONS, "kind must be cannot_reproduce, owner_question, owner_accepted or reopen")
+            if kind == "owner_accepted":
+                require(nonempty(resolution.get("decision")), "owner_accepted requires the owner's decision text")
+                require(isinstance(resolution.get("date"), str) and DATE.match(resolution["date"]),
+                        "owner_accepted requires the decision date (YYYY-MM-DD)")
+            elif kind == "cannot_reproduce":
                 require(nonempty(resolution.get("attempt")) and nonempty(resolution.get("build")),
                         "cannot_reproduce requires what was tried and the build it was tried on")
             else:
@@ -601,9 +611,12 @@ class Audit:
             by_id = {c["case_id"]: c for c in cases}
             questions = {i: by_id[i]["resolution"]["question"] for i in run["failed_ids"] if settlement(by_id[i]) == "owner_question"}
             closed = sorted(i for i in run["failed_ids"] if settlement(by_id[i]) == "cannot_reproduce")
+            accepted = {i: {k: by_id[i]["resolution"][k] for k in ("decision", "date")}
+                        for i in run["failed_ids"] if settlement(by_id[i]) == "owner_accepted"}
             partial = questions or any(c["initial"]["status"] == "blocked" for c in cases)
             self.patch(fact, {"phase": "partial" if partial else "complete", "cleanup_evidence": gate["cleanup_evidence"],
-                              "owner_questions": questions, "closed_cannot_reproduce": closed})
+                              "owner_questions": questions, "closed_cannot_reproduce": closed,
+                              "accepted_by_owner": accepted})
         else:
             raise ValueError(f"cannot advance phase {phase}")
         return self.status()
@@ -668,6 +681,8 @@ class Audit:
         return {"project": self.project, "run": self.run, "phase": run["phase"], "counts": counts,
                 "settlements": settlements,
                 "owner_questions": {i: by_id[i]["resolution"]["question"] for i, s in settlements.items() if s == "owner_question"},
+                "owner_accepted": {i: {k: by_id[i]["resolution"][k] for k in ("decision", "date")}
+                                   for i, s in settlements.items() if s == "owner_accepted"},
                 "completion_blockers": self.completion_blockers(run, cases, facts),
                 "readiness": run.get("readiness"),
                 "inventory_counts": inventory_counts, "added_cases": len(cases) - len(original) if original else None,
@@ -694,6 +709,10 @@ class Audit:
         closed = sorted(i for i, s in status["settlements"].items() if s == "cannot_reproduce")
         if closed:
             lines.extend(["## Closed: could not reproduce (counted as passed)", "", *[f"- {i}" for i in closed], ""])
+        if status["owner_accepted"]:
+            lines.extend(["## Passed by owner decision (the audit's expectation does not apply; not a tested pass)", ""])
+            lines.extend(f"- {i} ({d['date']}): {d['decision']}" for i, d in sorted(status["owner_accepted"].items()))
+            lines.append("")
         for item in [*status["cases"], *status["regression_neighbors"]]:
             lines.extend([f"## {item['case_id']}: {item['scenario'].get('title', '')}", ""])
             if item.get("resolution"):
@@ -747,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("record-batch").add_argument("--input", required=True)
     sub.add_parser("record-sweep").add_argument("--input", required=True)
     sub.add_parser("record-readiness", help="Phase 0: identities, fixture bundles, stacks and per-role smoke").add_argument("--input", required=True)
-    resolve = sub.add_parser("resolve", help="cannot_reproduce, owner_question (same failure twice) or reopen")
+    resolve = sub.add_parser("resolve", help="cannot_reproduce, owner_question (same failure twice), owner_accepted (owner ruled the expectation does not apply) or reopen")
     resolve.add_argument("--case", required=True)
     resolve.add_argument("--input", required=True)
     advance = sub.add_parser("advance")

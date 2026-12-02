@@ -1,0 +1,89 @@
+#!/bin/bash
+# lane-stack.sh start|health|stop|status|origin LANE [TIP]
+# One lane's DISPOSABLE app stack (own database, API, web, ports, sinks), config-driven. The project supplies the
+# hooks in $STACK_HOOKS (default $AUDIT_RUNNER_ROOT/stack-hooks.sh; see stack-hooks.example.sh):
+#   stack_checkout   put the code at $TIP into $LANE_DIR/target (default: a detached git worktree of $STACK_REPO)
+#   stack_db_start   start the lane's database on $PORT_DB (data under $LANE_DIR, never shared)
+#   stack_app_start  start API/worker/web in the background on $PORT_API/$PORT_WEB; append every PID to $LANE_DIR/state/pids
+#   stack_provision  (optional) create and verify the fixtures (fixture_kit.py readiness --lane $LANE)
+#   stack_health     exit 0 only when the stack serves exactly $TIP (e.g. the API's buildId == $TIP), all parts up
+#   stack_teardown   (optional) stop the database and anything the hooks started outside state/pids
+# Every path a hook writes is under $LANE_DIR (stack-relative config survives a worktree move; row 83). Processes are
+# stopped by PID from state/pids, never by pattern (pattern kills hit other agents' work; row 50).
+# Ports: $STACK_BASE_PORT + LANE * $STACK_PORTS_PER_LANE + offset (web 0, api 1, db 2, worker 3, extra 4..).
+# Exit 0 = done. `start` is idempotent: a healthy stack already at TIP is left alone.
+set -euo pipefail
+CMD=${1:?usage: lane-stack.sh start|health|stop|status|origin LANE [TIP]}; LANE=${2:?lane}; TIP=${3:-}
+ROOT=${AUDIT_RUNNER_ROOT:?set AUDIT_RUNNER_ROOT}
+STACK_HOOKS=${STACK_HOOKS:-$ROOT/stack-hooks.sh}
+STACK_REPO=${STACK_REPO:-$ROOT/repo.git}
+STACK_BASE_PORT=${STACK_BASE_PORT:-20000}; STACK_PORTS_PER_LANE=${STACK_PORTS_PER_LANE:-10}
+STACK_START_TIMEOUT=${STACK_START_TIMEOUT:-600}
+LANE_DIR=$ROOT/lanes/$LANE
+BASE=$((STACK_BASE_PORT + LANE * STACK_PORTS_PER_LANE))
+PORT_WEB=$BASE PORT_API=$((BASE + 1)) PORT_DB=$((BASE + 2)) PORT_WORKER=$((BASE + 3))
+ORIGIN=http://127.0.0.1:$PORT_WEB
+export ROOT LANE LANE_DIR TIP STACK_REPO PORT_WEB PORT_API PORT_DB PORT_WORKER ORIGIN
+umask 077
+mkdir -p "$LANE_DIR"/{state,private,logs,tmp}
+log() { echo "$(date +%Y-%m-%dT%H:%M:%S%z) lane $LANE: $*" | tee -a "$LANE_DIR/logs/lane-stack.log" >&2; }
+
+stack_checkout() {
+  local wt=$LANE_DIR/target
+  if [ -d "$wt" ] && [ "$(git -C "$wt" rev-parse HEAD 2>/dev/null)" = "$TIP" ]; then return 0; fi
+  [ -d "$wt" ] && { git -C "$STACK_REPO" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"; }
+  git -C "$STACK_REPO" worktree prune
+  git -C "$STACK_REPO" worktree add -q --detach "$wt" "$TIP"
+}
+stack_db_start() { :; }
+stack_provision() { :; }
+stack_teardown() { :; }
+[ -f "$STACK_HOOKS" ] || { log "no stack hooks at $STACK_HOOKS"; exit 2; }
+# shellcheck source=/dev/null
+. "$STACK_HOOKS"
+for f in stack_app_start stack_health; do declare -F "$f" >/dev/null || { log "hook $f missing in $STACK_HOOKS"; exit 2; }; done
+
+kill_pids() {
+  local pid
+  [ -f "$LANE_DIR/state/pids" ] || return 0
+  while read -r pid; do
+    [ -n "$pid" ] || continue
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  done < "$LANE_DIR/state/pids"
+  sleep 1
+  while read -r pid; do
+    [ -n "$pid" ] && { kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; }
+  done < "$LANE_DIR/state/pids"
+  rm -f "$LANE_DIR/state/pids"
+}
+
+healthy() {
+  [ -f "$LANE_DIR/state/stack-ready" ] && [ "$(cat "$LANE_DIR/state/build" 2>/dev/null)" = "${TIP:-$(cat "$LANE_DIR/state/build" 2>/dev/null)}" ] \
+    && TIP=${TIP:-$(cat "$LANE_DIR/state/build")} stack_health
+}
+
+case $CMD in
+  origin) echo "$ORIGIN" ;;
+  status) if healthy; then echo "lane $LANE healthy at $(cat "$LANE_DIR/state/build")"; else echo "lane $LANE down"; exit 1; fi ;;
+  health) healthy ;;
+  stop)
+    kill_pids; stack_teardown; rm -f "$LANE_DIR/state/stack-ready"; log "stopped" ;;
+  start)
+    [ -n "$TIP" ] || { log "start needs a TIP"; exit 2; }
+    if healthy; then log "already serving ${TIP:0:12}"; exit 0; fi
+    kill_pids; rm -f "$LANE_DIR/state/stack-ready"
+    stack_checkout
+    stack_db_start
+    stack_app_start
+    echo "$TIP" > "$LANE_DIR/state/build"
+    t0=$(date +%s)
+    until stack_health; do
+      if [ $(( $(date +%s) - t0 )) -ge "$STACK_START_TIMEOUT" ]; then
+        log "did not become healthy serving ${TIP:0:12} in ${STACK_START_TIMEOUT}s"; kill_pids; stack_teardown; exit 1
+      fi
+      sleep 1
+    done
+    stack_provision || { log "fixture provisioning failed"; kill_pids; stack_teardown; exit 1; }
+    touch "$LANE_DIR/state/stack-ready"; log "ready at $ORIGIN serving ${TIP:0:12}" ;;
+  *) log "unknown command $CMD"; exit 2 ;;
+esac

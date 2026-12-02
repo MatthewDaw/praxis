@@ -427,6 +427,30 @@ def test_failure_after_cannot_reproduce_reopens_the_case(audit):
         audit.advance(DONE)
 
 
+def test_owner_accepted_closes_as_passed_by_decision_and_shows_separately(audit):
+    audit.record('A', evidence('failed'))
+    audit.record('B', evidence())
+    freeze(audit)
+    with pytest.raises(ValueError, match='decision text'):
+        audit.resolve('A', {'kind': 'owner_accepted', 'date': '2026-12-01'})
+    with pytest.raises(ValueError, match='decision date'):
+        audit.resolve('A', {'kind': 'owner_accepted', 'decision': 'Reset links stay single-use', 'date': 'yesterday'})
+    out = audit.resolve('A', {'kind': 'owner_accepted', 'date': '2026-12-01',
+                              'decision': "Reset links stay single-use; the two-tab step doesn't apply"})
+    assert out['settlement'] == 'owner_accepted'
+    assert audit.status()['owner_accepted'] == {'A': {'decision': "Reset links stay single-use; the two-tab step doesn't apply",
+                                                      'date': '2026-12-01'}}
+    audit.advance({'observed_build': 'sha1', 'fixes': {}})
+    audit.advance({'observed_build': 'sha1', 'deployment': {'target': 'https://example.test', 'build': 'sha2',
+                   'healthy': True, 'migrations_verified': True, 'evidence': 'release:sha2'}})
+    audit.advance(DONE)
+    run = audit.one('run')['meta']
+    assert run['phase'] == 'complete' and run['accepted_by_owner']['A']['date'] == '2026-12-01'
+    assert run['closed_cannot_reproduce'] == [] and run['owner_questions'] == {}
+    report = audit.report()
+    assert 'Passed by owner decision' in report and "two-tab step doesn't apply" in report
+
+
 def test_owner_question_only_through_the_convergence_rule(audit):
     audit.record('A', evidence('failed'))
     audit.record('B', evidence())

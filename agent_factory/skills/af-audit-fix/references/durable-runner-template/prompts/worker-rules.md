@@ -38,7 +38,10 @@ OWNER RULES (binding; behavior they grant is correct, an expectation that contra
    a real product change (render path, data fetching, shared shell) is required, never a test or a timeout tweak.
    When several speed cases share a cause (the app shell, a shared query), fix the shared cause once and list the
    cases it covers.
-8. A product decision the owner rules do not answer: make no change and set "needs_design" to the exact question.
+8. A product decision the owner rules do not answer: make no change and set "needs_design" to an explicit
+   product-choice claim {"question": "<the exact choice>", "options": [...], "recommendation": "<what you would ship
+   and why>"}. Only such a claim reaches the owner; a bare question, or a decision asked for without a recommendation,
+   sends the case to a hands-on repair instead.
 9. Edit only with the edit tools (each file is claimed for your case); never git commit/reset/stash/rebase in a
    shared tree; never touch another case's files.
 

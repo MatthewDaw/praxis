@@ -1,0 +1,32 @@
+{
+  "repo": "repo.git",
+  "work_branch": "audit-fix-work",
+  "landing_branch": "audit-fix-landing",
+  "packages": [
+    {"name": "web", "path": "apps/web",
+     "test": "npx vitest run --reporter=json --outputFile={report} --includeTaskLocation {files}",
+     "related": "npx vitest related --run --reporter=json --outputFile={report} {files}",
+     "typecheck": "npx tsc --noEmit -p .",
+     "boot": ""},
+    {"name": "api", "path": "apps/api",
+     "test": "npx vitest run --reporter=json --outputFile={report} --includeTaskLocation {files}",
+     "related": "npx vitest related --run --reporter=json --outputFile={report} {files}",
+     "typecheck": "npx tsc --noEmit -p .",
+     "boot": "node scripts/boot-check.mjs"}
+  ],
+  "env": {"CI": "1", "NO_COLOR": "1", "FORCE_COLOR": "0", "TEST_FULL_CENSUS": "1"},
+  "check_prefix": ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--quiet", "-p", "MemoryMax=4G",
+                   "-p", "MemorySwapMax=0", "-p", "RuntimeMaxSec=1500", "--same-dir", "--"],
+  "reviewer": {"cmd": ["claude", "-p", "--model", "{model}", "--output-format", "json", "--no-session-persistence",
+                       "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}", "--tools", ""],
+               "model": "sonnet", "timeout_s": 480, "output": "claude-json"},
+  "review_fix": {"cmd": ["claude", "-p", "--model", "sonnet", "--dangerously-skip-permissions",
+                         "--tools", "Bash,Read,Write,Edit,Glob,Grep"], "timeout_s": 900},
+  "owner_rules": "owner-rules.md",
+  "slots": 2,
+  "extra_slot_min_mem_mb": 9000,
+  "check_mem_mb": 3000,
+  "slot_yield_s": 45,
+  "shared_package_re": "^packages/",
+  "migrations": {"path_re": "/migrations/", "sql_re": "/migrations/\\d{4}_[\\w-]+\\.sql$", "test_re": "migrat|schema"}
+}

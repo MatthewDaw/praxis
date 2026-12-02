@@ -1,0 +1,15 @@
+{
+  "identities": {
+    "admin": {"provisioner": "node kit/fixture-tool.mjs identity admin", "probe": "node kit/fixture-preflight.mjs identity admin", "revision": "r1"},
+    "member": {"provisioner": "node kit/fixture-tool.mjs identity member", "probe": "node kit/fixture-preflight.mjs identity member", "revision": "r1"}
+  },
+  "bundles": {
+    "teams": {"provisioner": "node kit/fixture-tool.mjs bundle teams", "probe": "node kit/fixture-preflight.mjs bundle teams",
+              "revision": "r1", "notes": "kit/FIXTURES.md#teams"},
+    "payments": {"missing": "no payment sandbox account yet", "affected_case_ids": ["PAY-01", "PAY-02"]}
+  },
+  "smoke": [
+    {"role": "admin", "route": "/teams", "cmd": "node kit/smoke.mjs"},
+    {"role": "member", "route": "/home", "cmd": "node kit/smoke.mjs"}
+  ]
+}

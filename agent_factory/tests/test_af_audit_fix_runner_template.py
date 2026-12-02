@@ -47,3 +47,12 @@ def test_checker_prompt_carries_settled_page_source_location_and_speed_target_ru
         assert clause in rules, clause
     supervisor = (TEMPLATE / "audit-supervisor.py").read_text()
     assert "SPEED_TARGETS = {" in supervisor and "{checker_rules()}" in supervisor
+
+
+def test_scripts_keep_their_exec_bit_and_no_macos_metadata():
+    """Incident row 100: kit copies lost exec bits and gained `._*` files."""
+    for path in TEMPLATE.rglob("*"):
+        if path.is_file() and "__pycache__" not in path.parts:
+            assert not path.name.startswith("._") and path.name != ".DS_Store", path.name
+            if path.suffix in (".py", ".sh") and path.read_text(errors="replace").startswith("#!"):
+                assert path.stat().st_mode & 0o111, f"{path.name} has a shebang but no exec bit"

@@ -1,0 +1,11 @@
+[Unit]
+Description=@PREFIX@ recheck runner (normal rechecks and the final pass in rounds; one bounded pass)
+
+[Service]
+Type=oneshot
+Environment=AUDIT_RUNNER_ROOT=@ROOT@ AUDIT_UNIT_PREFIX=@PREFIX@
+ExecStart=/usr/bin/python3 @ROOT@/bin/recheck_runner.py --root @ROOT@ tick
+KillMode=mixed
+TimeoutStopSec=600
+TimeoutStartSec=9000
+MemoryMax=600M

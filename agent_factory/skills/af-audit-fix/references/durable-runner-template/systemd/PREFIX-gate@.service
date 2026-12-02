@@ -1,0 +1,13 @@
+[Unit]
+Description=@PREFIX@ landing gate slot %i (drain due candidates, then exit; started by the repair wake)
+
+[Service]
+Type=oneshot
+Environment=AUDIT_RUNNER_ROOT=@ROOT@ AUDIT_UNIT_PREFIX=@PREFIX@
+ExecStart=/usr/bin/python3 @ROOT@/bin/landing_gate.py --root @ROOT@ land --slot %i
+# SIGTERM goes to the gate only (it finishes the case in flight, then exits); its child checks are never killed
+# mid-case by a stop or a time limit (row 78). Each check runs in its own memory-capped scope (gate.json check_prefix).
+KillMode=mixed
+TimeoutStopSec=2700
+TimeoutStartSec=7200
+MemoryMax=600M

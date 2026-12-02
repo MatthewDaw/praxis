@@ -12,6 +12,6 @@ for f in "$SRC"/PREFIX-*; do
       -e "s#@BOOT_CMD@#$BOOT_CMD#g" -e "s#@MODEL_ENV_FILE@#$MODEL_ENV_FILE#g" "$f" > "$out"
 done
 systemctl --user daemon-reload
-for t in watchdog guard repair overseer; do systemctl --user enable --now "$PREFIX-$t.timer"; done
+for t in watchdog guard repair recheck overseer; do systemctl --user enable --now "$PREFIX-$t.timer"; done
 systemctl --user enable "$PREFIX-boot.service"
 loginctl show-user "$USER" -p Linger | grep -q yes || echo "WARNING: run 'loginctl enable-linger $USER' or the units stop with the last session"

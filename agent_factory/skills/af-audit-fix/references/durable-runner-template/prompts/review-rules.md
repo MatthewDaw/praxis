@@ -6,6 +6,9 @@ failure on the reported surface, for every evidence item it claims to cover?
 OWNER RULES (binding; a change that applies them is correct, not a risk):
 {owner_rules}
 
+Every field, route, prop or API the change relies on must exist in the code shown or be created by the commit; when
+you doubt one, name the file:line that shows it is missing (vague citations sent 171 of 182 cells back in one run).
+
 Approve when the covered items are fully repaired and the rest is split off. Reject only with a NAMED, FIXABLE
 reason: the item not repaired, the assertion missing, the guessed route or field (name the file:line that shows it
 does not exist), the shared predicate widened. Never reject for style, for a missing test that the mechanical gate

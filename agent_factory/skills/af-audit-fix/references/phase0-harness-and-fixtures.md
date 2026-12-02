@@ -57,6 +57,13 @@ bundle list into the readiness record.
 
 ## The readiness record (Praxis gate)
 
+`durable-runner-template/fixture_kit.py` produces it from `<root>/fixtures.json` (see `fixtures.example.json`):
+each identity and bundle declares an idempotent `provisioner` (run twice; both runs must succeed) and a `probe` that
+verifies it through the app; a bundle that cannot exist yet declares `missing` with its `affected_case_ids`; `smoke`
+lists a key page per role. `fixture_kit.py --root R readiness --lane N --origin URL --out readiness.json` writes the
+record below (a bundle whose probe fails is never recorded ready); `fixture_kit.py probe` is the batch-boundary
+identity probe (a failing identity is re-provisioned once). `lane-stack.sh` runs it as the `stack_provision` hook.
+
 ```bash
 python -m agent_factory.af_audit_fix --project P --org O --run R init --input inventory.json \
   --target http://127.0.0.1:5291 --build <sha> --require-readiness

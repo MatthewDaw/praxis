@@ -13,7 +13,9 @@ State lives under <root>/shared as small JSON files, so a crash or restart resum
   final-pass.json          the final pass in rounds (mode, round, phase, tip, passed, stalls, ...)
   held.json                final-pass failures held until the current sweep ends
   decisions.jsonl          one line per gate/routing decision (landed, rejected, closed-cannot-reproduce, ...)
-  needs-design.jsonl       owner questions (convergence stops and design questions)
+  needs-design.jsonl       owner questions: only explicit product-choice claims (question + recommendation)
+  handson-queue.jsonl      cases escalated to a hands-on repair (two test-only failures, the same failure twice,
+                           a decision asked for without a change)
   owner-list.jsonl         the owner-facing list of cases that need a person
   tracked-cases.json       {"cases": [...]} every case the run promised to settle (a regression lease joins it)
   handson-heartbeat/<case> touched by whoever repairs a hands-on case
@@ -131,6 +133,14 @@ def checker_rules(speed_targets: dict | None = None) -> str:
                         "none configured: judge every page against the scenario's own budget.")
 
 
+def product_choice(claim) -> dict | None:
+    """An explicit product-choice claim, the only thing that becomes an owner question:
+    {"question": "...", "recommendation": "...", "options"?: [...]} with a question AND a recommendation."""
+    if isinstance(claim, dict) and str(claim.get("question") or "").strip() and str(claim.get("recommendation") or "").strip():
+        return {k: claim[k] for k in ("question", "recommendation", "options") if k in claim}
+    return None
+
+
 def merge(base: dict, extra: dict) -> dict:
     out = dict(base)
     for key, value in (extra or {}).items():
@@ -153,6 +163,7 @@ class Pipeline:
         self.needs_design = self.sh / "needs-design.jsonl"
         self.owner_list = self.sh / "owner-list.jsonl"
         self.converge_log = self.sh / "convergence-log.jsonl"
+        self.handson_queue = self.sh / "handson-queue.jsonl"
         self.heartbeats = self.sh / "handson-heartbeat"
         self.stack_hold = self.sh / "stack-hold.json"
         self.sweep_hold = self.sh / "sweep-hold.json"
@@ -197,11 +208,15 @@ class Pipeline:
         return int(self.cfg["max_attempts"])
 
     def converge_gate(self, case: str) -> str | None:
-        """Call before every new writer attempt on a converge lease. Records why the previous attempt failed;
-        the same failure twice stops the case with a concrete owner question instead of another blind attempt."""
+        """Call before every new writer attempt on a converge lease. Records why the previous attempt failed and stops
+        blind repetition. Two test-only failures, or the same failure twice, go to a HANDS-ON repair (a person or the
+        coordinator takes the case; shared/handson-queue.jsonl), not to the owner. Only an explicit product-choice claim
+        (question + recommendation, see product_choice) becomes an owner question. Returns why it stopped, or None."""
         lease = self.lease(case)
         if not lease.get("converge") or not lease.get("attempts"):
             return None
+        if int(lease.get("test_only_failures") or 0) >= 2:
+            return self.escalate_hands_on(case, "two test-only failures: the writers keep avoiding the product change")
         sig = failure_sig(lease.get("last_note"))
         if not sig:
             return None
@@ -210,23 +225,41 @@ class Pipeline:
             seen.append(sig)
             self.save_lease(case, lease)
             return None
+        append_jsonl(self.converge_log, {"ts": now(), "case": case, "event": "convergence-stop", "sig": sig})
+        choice = product_choice(lease.get("product_choice"))
+        if not choice:
+            return self.escalate_hands_on(case, f"the same failure twice: {str(lease.get('last_note'))[:200]}")
         res = (self.handoff(case).get("case") or {}).get("result") or {}
         question = (f"{case} failed twice for the same reason after {lease.get('attempts')} repair attempts: "
-                    f"{str(lease.get('last_note'))[:260]}. For {res.get('route') or 'the reported page'} as "
-                    f"{res.get('role') or 'the audited role'}: does the expectation still hold (expected: "
-                    f"{str(res.get('expected') or 'see scenario')[:200]}), and if so what must the product do differently "
-                    f"from the repairs tried? If not, which behavior is correct?")
+                    f"{str(lease.get('last_note'))[:260]}. Product choice for {res.get('route') or 'the reported page'} as "
+                    f"{res.get('role') or 'the audited role'}: {choice['question']} Recommendation: {choice['recommendation']}")
+        return self.ask_owner(case, question, "the same failure twice, with a product-choice claim")
+
+    def ask_owner(self, case: str, question: str, why: str) -> str:
+        lease = self.lease(case)
         lease.update(state="needs-design", converge_stopped=now(), question=question)
         self.save_lease(case, lease)
-        append_jsonl(self.needs_design, {"ts": now(), "case": case, "kind": "convergence-stop", "question": question})
-        append_jsonl(self.owner_list, {"ts": now(), "case": case, "why": "the same failure twice", "question": question})
-        append_jsonl(self.converge_log, {"ts": now(), "case": case, "event": "convergence-stop", "sig": sig})
+        append_jsonl(self.needs_design, {"ts": now(), "case": case, "kind": "product-choice", "question": question})
+        append_jsonl(self.owner_list, {"ts": now(), "case": case, "why": why, "question": question})
         return question
+
+    def escalate_hands_on(self, case: str, why: str) -> str:
+        """Hand the case to a hands-on repair: no automatic writer dispatches it while its heartbeat is fresh; with no
+        heartbeat for hands_on_stale_s it returns to the pipeline as a converge lease (release_stale_hands_on)."""
+        lease = self.lease(case)
+        lease.update(owner_hands_on=True, converge=True, state="new", hands_on_since=now(), escalated=why[:300],
+                     escalations=int(lease.get("escalations") or 0) + 1, last_note=f"hands-on: {why}"[:200])
+        self.save_lease(case, lease)
+        append_jsonl(self.handson_queue, {"ts": now(), "case": case, "why": why[:600]})
+        append_jsonl(self.converge_log, {"ts": now(), "case": case, "event": "escalated-hands-on", "why": why[:200]})
+        return f"hands-on: {why}"
 
     def charge(self, case: str, note: str) -> str:
         """A failed attempt: count it, keep the reason, and settle the lease if its cap is reached."""
         lease = self.lease(case)
         lease["attempts"] = int(lease.get("attempts") or 0) + 1
+        if re.search(r"test-only", str(note), re.I):
+            lease["test_only_failures"] = int(lease.get("test_only_failures") or 0) + 1
         lease["last_note"] = note
         lease["state"] = "failing" if lease["attempts"] >= self.attempt_cap(lease) else "retry"
         self.save_lease(case, lease)
@@ -283,10 +316,14 @@ class Pipeline:
         changed = [f for f in result.get("changed_files") or [] if not re.search(self.cfg["gate"]["test_re"], f)]
         no_change = not changed
         if no_change and result.get("needs_design"):
-            lease.update(state="needs-design", question=result["needs_design"])
+            choice = product_choice(result["needs_design"])
+            if not choice:   # a decision asked for without a change and without a recommendation: a person looks first
+                self.escalate_hands_on(case, "the writer asked for a decision without a change: "
+                                       + str(result["needs_design"])[:240])
+                return "hands-on"
+            lease.update(product_choice=choice)
             self.save_lease(case, lease)
-            append_jsonl(self.needs_design, {"ts": now(), "case": case, "kind": "writer", "question": result["needs_design"]})
-            append_jsonl(self.owner_list, {"ts": now(), "case": case, "why": "design question", "question": result["needs_design"]})
+            self.ask_owner(case, f"{choice['question']} Recommendation: {choice['recommendation']}", "product-choice claim")
             return "needs-design"
         if no_change:
             in_loop = lease.get("converge") or lease.get("final_pass") or lease.get("owner_hands_on")
@@ -302,8 +339,12 @@ class Pipeline:
                 return "not-submitted"
         lease["state"] = "candidate"
         self.save_lease(case, lease)
+        # everything the landing gate re-checks travels with the candidate (landing_gate.py)
         wj(self.candidates / f"{case}.json", {"case": case, "ts": now(), "files": result.get("changed_files"),
-                                              "no_change_proof": result.get("no_change_proof")})
+                                              "changed_files": result.get("changed_files"), "sha": result.get("commit"),
+                                              "no_change_proof": result.get("no_change_proof"),
+                                              "recheck_evidence": result.get("recheck_evidence"), "turn_dir": str(turn_dir),
+                                              **{k: result[k] for k in ("covers", "split_off", "needs_migration") if result.get(k)}})
         return "candidate"
 
     def close_cannot_reproduce(self, case: str, why: str) -> None:
@@ -566,7 +607,7 @@ class Pipeline:
         lease = self.lease(case)
         if fresh:
             # a failing check with no lease (a sweep neighbor): a suspected regression of its unit's landed repairs.
-            # Converge rules (no cap, verify first, the same failure twice -> owner question); the run cannot close over it.
+            # Converge rules (no cap, verify first, the same failure twice -> hands-on); the run cannot close over it.
             lease.update(regression=True, converge=True, attempts=0, regression_ts=now())
             tracked = rj(self.tracked, {})
             tracked["cases"] = sorted(set(tracked.get("cases") or []) | {case})

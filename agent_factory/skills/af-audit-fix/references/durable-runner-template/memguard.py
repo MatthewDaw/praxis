@@ -48,18 +48,25 @@ def candidates():
         except OSError:
             continue
         for pid in pids:
-            if str(pid) != show.get("MainPID"):
-                yield unit, pid, rss_mb(pid)
+            yield unit, pid, rss_mb(pid), str(pid) == show.get("MainPID")
+
+
+def pick_victim(procs, avail_mb, guard_mb=GUARD_MB, victim_mb=VICTIM_MB):
+    """The process to kill: the largest child above victim_mb, only below the memory line, NEVER a unit's main process
+    (a dead main process is a lost turn or gate case; a killed child is exit 137 the turn survives). procs:
+    [(unit, pid, rss_mb, is_main)]. None = kill nothing."""
+    if avail_mb >= guard_mb:
+        return None
+    victims = sorted((c for c in procs if not c[3] and c[2] > victim_mb), key=lambda c: -c[2])
+    return victims[0][:3] if victims else None
 
 
 def guard_once():
     avail = mem_available_mb()
-    if avail >= GUARD_MB:
+    victim = pick_victim(list(candidates()), avail)
+    if not victim:
         return None
-    victims = sorted((c for c in candidates() if c[2] > VICTIM_MB), key=lambda c: -c[2])
-    if not victims:
-        return None
-    unit, pid, rss = victims[0]
+    unit, pid, rss = victim
     try:
         os.kill(pid, 9)
     except OSError:

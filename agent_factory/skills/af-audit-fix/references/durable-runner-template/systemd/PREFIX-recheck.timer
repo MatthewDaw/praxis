@@ -1,0 +1,10 @@
+[Unit]
+Description=@PREFIX@ recheck runner timer
+
+[Timer]
+OnActiveSec=60s
+OnUnitInactiveSec=120s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

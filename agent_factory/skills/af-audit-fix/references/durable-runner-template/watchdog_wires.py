@@ -254,6 +254,8 @@ def journal_runs(prefix: str) -> tuple[list, list]:
         if not isinstance(msg, str):
             continue
         m = re.match(r"^(\S+\.service): (Failed with result|Deactivated successfully|Succeeded)", msg)
+        if m and not m.group(1).startswith(prefix + "-"):
+            continue   # a shared host: other software's failing units are never this run's crash loop (row 53)
         if m:
             runs.append((ts, m.group(1), "fail" if m.group(2) == "Failed with result" else "ok"))
             continue

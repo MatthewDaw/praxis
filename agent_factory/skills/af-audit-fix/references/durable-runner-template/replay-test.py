@@ -51,6 +51,13 @@ class Env:
         p.save_lease(case, {"state": "new", "attempts": 0, **fields})
         self.core.wj(p.handoffs / f"{case}.json", {"case": {"result": {"route": "/teams", "role": "admin", "expected": "Team saves"}}})
 
+    def mod(self, name):
+        return load(self.bindir, name)
+
+    def fake(self):
+        """A fake project (fake_project.py): git repo, stub test runner, reviewer, review-fix turn and checker."""
+        return self.mod("fake_project").FakeProject(self.tmp, self.bindir)
+
     def close(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -64,12 +71,30 @@ def sc_convergence_stop(e):
     p.charge("A", "reviewer: the test asserts a helper, not the screen (attempt 2 of 2)")
     check(p.lease("A")["state"] == "retry", "converge lease has no cap")
     q = p.converge_gate("A")
-    check(q and "failed twice" in q, "same failure twice must stop with an owner question")
-    check(p.lease("A")["state"] == "needs-design", "stopped case is needs-design")
-    check(any(r["case"] == "A" for r in e.core.rows(p.owner_list)), "question on the owner list")
+    check(q and q.startswith("hands-on"), f"the same failure twice without a product-choice claim goes hands-on: {q}")
+    check(p.lease("A")["owner_hands_on"] and p.lease("A")["state"] == "new", "hands-on lease, waiting for a person")
+    check(not e.core.rows(p.owner_list), "no owner question without a product-choice claim")
+    check(any(r["case"] == "A" for r in e.core.rows(p.handson_queue)), "on the hands-on queue")
     e.lease(p, "B", converge=True)
     p.charge("B", "usage limit reached, attempt refunded")
     check(p.converge_gate("B") is None, "a refund is not a failure signature")
+    e.lease(p, "T", converge=True)
+    p.charge("T", "rejected: test-only change without a no_change_proof (first)")
+    check(p.converge_gate("T") is None, "one test-only failure: try again")
+    p.charge("T", "rejected: test-only change without a no_change_proof: a test cannot repair (second, other text)")
+    check((p.converge_gate("T") or "").startswith("hands-on: two test-only"), "two test-only failures go hands-on")
+    e.lease(p, "Q", converge=True, product_choice={"question": "Keep single-use reset links?", "recommendation": "Yes"})
+    for i in (1, 2):
+        p.charge("Q", f"reviewer: two-tab step contradicts single-use links (attempt {i})")
+        q = p.converge_gate("Q")
+    check(q and "Recommendation: Yes" in q and p.lease("Q")["state"] == "needs-design", "a product-choice claim is an owner question")
+    check([r["case"] for r in e.core.rows(p.owner_list)] == ["Q"], "only the product-choice case is on the owner list")
+    e.lease(p, "W")
+    route = p.on_writer_result("W", {"changed_files": [], "needs_design": "Which behavior is right?"}, e.tmp)
+    check(route == "hands-on" and p.lease("W")["owner_hands_on"], "a decision asked for without a change goes hands-on")
+    e.lease(p, "X")
+    route = p.on_writer_result("X", {"changed_files": [], "needs_design": {"question": "Allow two tabs?", "recommendation": "No"}}, e.tmp)
+    check(route == "needs-design" and "Recommendation: No" in p.lease("X")["question"], "an explicit claim with a recommendation asks the owner")
 
 
 def sc_attempt_caps(e):
@@ -432,6 +457,9 @@ SCENARIOS = [sc_convergence_stop, sc_attempt_caps, sc_cannot_reproduce_closes, s
              sc_checker_rules, sc_gate_mechanical, sc_rounds_cycle, sc_later_failure_supersedes_pass,
              sc_converge_stall_never_unverifiable, sc_hands_on_stale_release, sc_writers_by_memory, sc_triage,
              sc_completion_guard, sc_crash_loop, sc_no_progress, sc_overseer_limits, sc_disk_wire, sc_tsc_slot]
+# The reusable gate, recheck runner, lane stack, fixture kit and supervision scripts, each against a fake project.
+_kit = load(HERE, "replay_kit_scenarios")
+SCENARIOS += _kit.SCENARIOS
 
 
 def main() -> int:

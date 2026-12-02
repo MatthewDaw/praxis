@@ -43,15 +43,18 @@ browser verification (rechecks and the final pass). The faster design below is t
 
 ## Gate order (cheap and decisive first)
 
+Implemented by `durable-runner-template/landing_gate.py` (configured by `gate.json`; see durable-local-runner.md).
+
 1. Static: scope (files, lines, packages, allowed paths), product + test present (test-only only with a
    `no_change_proof`), no weakening patterns, owner-sanctioned assertion edits only, spelling and copy rules.
    A product change without `recheck_evidence` that matches the handoff's failing result (role, viewport, steps,
-   expected text) is refused here (`autoland.recheck_evidence_ok`), before any test runs.
+   expected text) is refused here (`Pipeline.verify_first`, called by the gate's `static_reasons`), before any test
+   runs. Files the writer did not declare in `changed_files` are refused (another case's work swept in).
 2. Regression proof: product change reverted, at least one changed test fails on an assertion; with the change,
    all changed tests pass.
 3. Typecheck of touched packages (slot-limited), `related` tests with baseline compare, boot check.
 4. Reviewer (one round), then review-fix in place on a fixable rejection, then steps 1-3 again.
-5. Land under the landing lock; slot 2 publishes by fast-forward or a clean replay onto a moved tip, otherwise
+5. Land under the landing lock; a slot whose base moved publishes by fast-forward or a clean replay onto a moved tip, otherwise
    hands the candidate back to slot 1 with nothing charged.
 
 ## Verify first, verbatim (owner 2026-12-01)
@@ -85,6 +88,9 @@ Why: in the 2026-12-01 run four hands-on repairs were browser-verified only on t
 then failed the final-pass sweep, which replays the whole scenario (incident ledger rows 111-112).
 
 ## Verification rules
+
+Implemented by `durable-runner-template/recheck_runner.py` (configured by `recheck.json`), with each lane's stack
+from `lane-stack.sh` and the checker prompt `prompts/checker-turn.md` + `prompts/checker-rules.md`.
 
 - Every recheck is a real browser run of the case's own steps, role and viewport on a disposable stack built
   from the exact tip, recorded in the Praxis ledger with evidence.

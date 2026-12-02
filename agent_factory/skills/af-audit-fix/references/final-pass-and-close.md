@@ -40,10 +40,14 @@ The local pipeline settles cases; the Praxis ledger records the same outcome so 
   (counts as passed; a later failed re-audit voids it);
 - owner question: `resolve --input {"kind": "owner_question", "question": "...", "failures": [<two attempt notes>]}`
   (refused unless two failures share a signature);
+- owner decision that the expectation does not apply: `resolve --input {"kind": "owner_accepted", "decision":
+  "<the owner's ruling, verbatim>", "date": "YYYY-MM-DD"}`. Closes the case as passed-by-decision; it is listed
+  separately ("Passed by owner decision") from tested passes, in status (`owner_accepted`) and the run record
+  (`accepted_by_owner`). Use it only for an owner ruling, never for a case nobody could fix.
 - owner answered: `resolve --input {"kind": "reopen", "owner_answer": "..."}`;
 - close: `advance` from reaudit with `"open_work": []` (the completion guard; any live lease, gate check, held
   failure or sweep goes in that list and blocks the close). The phase becomes `partial` when owner questions or
-  blocked cases remain, `complete` otherwise.
+  blocked cases remain, `complete` otherwise (owner-accepted cases do not make it partial).
 
 ## Final summary (FINAL-SUMMARY.md)
 

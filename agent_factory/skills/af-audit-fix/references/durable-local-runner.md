@@ -80,10 +80,65 @@ turn killed a workflow after 10 minutes; Tailscale drops killed held ssh jobs; a
 | `host-preflight.sh` | Phase 0 host readiness (systemd, linger, keepalive, disk lines, tmpfs, memory, model smoke turn, Praxis, replay-test) |
 | `systemd/PREFIX-*.{service,timer}`, `install-units.sh` | Unit templates (repair wake 60 s, watchdog 30 s, guard 60 s, overseer hourly, `lane@` stacks with memory caps, boot recovery) rendered with the run's root and prefix |
 | `prompts/worker-rules.md`, `prompts/review-rules.md`, `owner-rules.example.md`, `pipeline.example.json` | Writer and reviewer prompts with the owner-rules slot; the config every script reads |
+| `landing_gate.py`, `gate.example.json`, `prompts/review-fix.md`, `systemd/PREFIX-gate@.service` | The landing gate (see below) |
+| `recheck_runner.py`, `recheck.example.json`, `prompts/checker-turn.md`, `prompts/checker-rules.md`, `systemd/PREFIX-recheck.{service,timer}` | Normal rechecks and the final pass in rounds (see below) |
+| `lane-stack.sh`, `stack-hooks.example.sh` | One lane's disposable stack: ports per lane, start/health/stop, the project's hooks |
+| `fixture_kit.py`, `fixtures.example.json` | Phase 0 probe and provisioner contract; writes the readiness record Praxis checks |
+| `deploy-kit.sh` | The install discipline: replay-test on the staging copy, verified backup, atomic move, ops-notes undo line |
+| `fake_project.py`, `replay_kit_scenarios.py` | A fake project (git repo, stub test runner, reviewer, review-fix turn, checker, stack hooks) and the scenarios that drive every reusable piece through it; replay-test runs them |
 
-The project-specific drivers (lane stack script, fixture kit, the gate's test runner invocation, the recheck
-runner) are written per site against these modules; the MVPVU drivers that produced the rules are recorded in the
-incident ledger, not shipped.
+Everything above is project-neutral: a new site writes config files and two small adapters (the stack hooks and
+the browser checker command), never a new gate or recheck runner.
+
+## Configure a new site
+
+1. Copy the template to `<root>/bin` with `deploy-kit.sh <template> <root>` (it runs replay-test first).
+2. `<root>/pipeline.json` (from `pipeline.example.json`): run name, unit prefix, attempt caps, writer memory budget,
+   window sizes, `gate.source_re`/`forbidden_re`/`test_re`, `speed_targets`, `timers` (add `recheck`).
+3. `<root>/gate.json` (from `gate.example.json`): `repo`, `work_branch`, `landing_branch`; one entry per package
+   with `path` and the commands `test`/`related` (they must write a JSON report to `{report}`: the jest/vitest shape
+   or the native `{"tests": [{file, name, status, line, message}]}`), `typecheck`, `boot`; `env` (turn bail off
+   here); `check_prefix` (a memory-capped scope per check); `reviewer.cmd` (prompt on stdin, `{model}` filled in;
+   `output: claude-json` or plain text), `review_fix.cmd`; `owner_rules`; `slots` and `extra_slot_min_mem_mb`;
+   `migrations` (empty `path_re` = migrations never land).
+4. `<root>/stack-hooks.sh` (from `stack-hooks.example.sh`): `stack_app_start` and `stack_health` at least.
+   `stack_health` must prove the build (`buildId == $TIP`), not just an open port.
+5. `<root>/recheck.json` (from `recheck.example.json`): `lanes`, `extra_lanes`, `stack_cmd`
+   (`["bin/lane-stack.sh"]`), `checker_cmd` (runs the browser checks of one window: reads `AUDIT_CHECKS_FILE`, a
+   list of `{case, role, viewport, route, steps, expected, prompt}`, touches `AUDIT_PROGRESS_DIR/<case>` while it
+   works and writes `AUDIT_VERDICTS_DIR/<case>.json` `{"verdict", "result"}`), `units_file`,
+   `original_verdicts_file`, `scenarios_file`, `batch`.
+6. `<root>/fixtures.json` (from `fixtures.example.json`), then `bin/fixture_kit.py --root <root> readiness --lane N
+   --origin <url> --out readiness.json` and `af_audit_fix record-readiness --input readiness.json`.
+7. Writers commit one commit per candidate on the work branch with the trailer `Audit-Case: <case>` and report
+   `commit` and `changed_files` in result.json; `pipeline_core.on_writer_result` writes the candidate the gate reads.
+8. `bin/install-units.sh ...` renders and enables the units; the repair wake starts `<prefix>-gate@1` and
+   `<prefix>-gate@2` (`systemctl --user start --no-block`); the recheck timer runs `recheck_runner.py tick`.
+
+## The landing gate (`landing_gate.py`)
+
+The only writer of the landing branch (every landing commit carries `Gate: landing_gate`; `landing_gate.py
+foreign-landings --since <pin>` lists anything else). Per candidate, cheap and decisive first: static rules and the
+verify-first evidence check; the regression proof (product reverted to the tip, a changed test fails; with the
+change, all pass); typecheck, boot and `related` tests per touched package with a per-test-id baseline on the tip and
+one flake rerun; the reviewer once, with one review-fix turn in place on a fixable rejection; then land under
+`shared/landing.lock`. A test-only commit with a `no_change_proof` lands its tests and closes the case (inside the
+loop: a browser recheck). Infrastructure (rc 124/137/143, no report, no memory) is parked with backoff and never
+charged; a model usage limit defers without a charge. Slots: `land --slot N`; slot 2+ takes only disjoint,
+non-shared packages and no migrations, starts only above `extra_slot_min_mem_mb`, leaves new work to an idle slot 1
+for `slot_yield_s`, and replays its tested change onto a tip another slot moved (or hands it back, uncharged).
+SIGTERM stops a slot between cases. Every decision is a line in `shared/decisions.jsonl` (files, changed lines,
+regression proof, typecheck, package tests, pre-existing red tests, reviewer verdict, slot, seconds).
+
+## The recheck runner (`recheck_runner.py`)
+
+`tick` is one bounded pass. Before the final pass, landed cases are held until `batch.min` wait (or the oldest has
+waited `batch.wait_s`), then checked as one batch with one neighbor per touched unit. `start-final` freezes the
+final pass in rounds; each `tick` then sweeps the open cases on a frozen tip over every lane (`extra_lanes` only
+here), with stall skips, passes carried, failures held until the sweep ends and released together, and a regression
+lease for any failing neighbor. `triage` sends queued, never-landed cases to the next sweep first. A stack that is
+unhealthy before or after a window turns that window's failures into stalls; memory aborts need 60 s of continuous
+low readings.
 
 ## WSL host rules
 
@@ -134,9 +189,12 @@ first-run dialogs (folder trust, surveys) in the config directory the units use;
 
 | Action | Command |
 |---|---|
-| Install | copy the template to `<root>/bin`, write `<root>/pipeline.json`, run `bin/install-units.sh <root> <prefix> ...` |
+| Install | `deploy-kit.sh <template> <root>`, write the configs (above), run `bin/install-units.sh <root> <prefix> ...` |
+| Gate now | `systemctl --user start <prefix>-gate@1` (or `python3 bin/landing_gate.py --root <root> land --slot 1 --once CASE`) |
+| Recheck now | `systemctl --user start <prefix>-recheck.service`; final pass: `python3 bin/recheck_runner.py --root <root> start-final` |
+| Change a pipeline script | edit a staging copy, then `bin/deploy-kit.sh <staging> <root> "<why>"` (never edit `bin/` live) |
 | Preflight | `bin/host-preflight.sh` (all PASS) |
 | Status | `python3 bin/pipeline_core.py --root <root> status`; `tail shared/watchdog.log shared/overseer.log` |
 | Pause writers | `touch shared/repair-paused` |
 | Overseer now | `systemctl --user start <prefix>-overseer.service` |
-| Stop | `systemctl --user disable --now <prefix>-{repair,watchdog,guard,overseer}.timer`, then stop `lane@N` |
+| Stop | `systemctl --user disable --now <prefix>-{repair,recheck,watchdog,guard,overseer}.timer`, then `bin/lane-stack.sh stop N` per lane |

@@ -29,18 +29,24 @@ VERIFY external signals → FINISH. Do not place authored check lists on tickets
 | 4. Final pass in rounds, close | [final-pass-and-close.md](references/final-pass-and-close.md) | `completion_blockers()` empty; ledger `advance` with `open_work: []` |
 
 Repair and verification start as soon as discovery finds the first failure and run in parallel with it. Rules
-that hold everywhere: could not reproduce = passed; the same failure twice becomes an owner question, never a
-silent cap; writers verify in a real browser before submitting; owner decisions go into `owner-rules.md`, which
+that hold everywhere: could not reproduce = passed; two test-only failures or the same failure twice go to a
+hands-on repair, never a silent cap, and only an explicit product-choice claim with a recommendation reaches the
+owner; an owner ruling that an expectation does not apply closes the case as `owner_accepted` (passed by decision); writers verify in a real browser before submitting; owner decisions go into `owner-rules.md`, which
 both writer and reviewer prompts carry; never wait for the owner on pipeline breakage. Every problem past runs hit,
 with its permanent fix and what enforces it, is in [incident-ledger.md](references/incident-ledger.md).
 
 For any long audit, run the durable runner in `references/durable-local-runner.md`: on Linux/WSL, systemd user
-units for lanes, repair wake, watchdog, guard and an hourly overseer, using the generic modules in
-`references/durable-runner-template/` (`pipeline_core.py`, `watchdog_wires.py`, `replay-test.py`, `tsc-slot.cjs`,
-`memguard.py`, unit templates, prompts); on macOS, the launchd example. Do not run a long audit as an interactive
-looping agent session, and never under tmux, nohup or a subagent; that is the slow, fragile path. Any change to
-pipeline code passes `replay-test.py --bindir <staging>` before it is installed, with a backup and an ops-notes undo
-line.
+units for lanes, repair wake, landing gate slots, recheck runner, watchdog, guard and an hourly overseer, all from the
+project-neutral kit in `references/durable-runner-template/`. A new site writes configs, not drivers:
+`pipeline.json`, `gate.json` (packages and their test/typecheck/boot commands, reviewer, slots), `recheck.json`
+(lanes, checker command, units), `stack-hooks.sh` (start and health of one lane's stack) and `fixtures.json`
+(provisioners and probes); "Configure a new site" in durable-local-runner.md lists every key. The kit:
+`landing_gate.py` (the only path to the landing branch), `recheck_runner.py` (rechecks and the final pass in
+rounds), `lane-stack.sh`, `fixture_kit.py`, `pipeline_core.py`, `watchdog_wires.py`, `memguard.py`, `tsc-slot.cjs`,
+`deploy-kit.sh`, unit templates and prompts. On macOS, the launchd example. Do not run a long audit as an interactive
+looping agent session, and never under tmux, nohup or a subagent; that is the slow, fragile path. Every pipeline
+change is installed by `deploy-kit.sh <staging> <root>`: replay-test on the staging copy (every reusable piece runs
+there against a fake project), a verified backup and an ops-notes undo line.
 
 ## Prepare and audit
 
@@ -302,7 +308,8 @@ checkout or long-lived lanes the owner keeps (for MVPVU: `website-2` and `ui-lan
 
 Freeze the initial audit report and failed case IDs before fixing. A frozen failure settles by a passing
 re-audit (a pass carries across deployments unless a later attempt failed), by `resolve --kind cannot_reproduce`
-(counts as passed), or by `resolve --kind owner_question` (refused unless two attempts failed the same way);
+(counts as passed), by `resolve --kind owner_accepted` with the owner's decision and date (passed by decision,
+listed separately), or by `resolve --kind owner_question` (refused unless two attempts failed the same way);
 `resolve --kind reopen` applies an owner answer. Fix evidence covers only failures still open. Closing the
 re-audit requires `"open_work": []` in the `advance` input: list any live lease, gate check, held failure or
 sweep there and the ledger refuses to close. Create located

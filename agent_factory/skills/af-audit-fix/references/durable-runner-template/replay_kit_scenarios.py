@@ -1,0 +1,544 @@
+"""Replay scenarios for the reusable kit pieces (landing gate, recheck runner, lane stack, fixture kit, supervision
+scripts). Each runs against fake_project.FakeProject: no real app, laptop, network or model. replay-test.py runs them
+after its own scenarios; each names the incident-ledger rows it enforces (RT:<name> in ../incident-ledger.md)."""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def check(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+
+def gate(e, fp, slot=1, **cfg):
+    lg = e.mod("landing_gate")
+    return lg, lg.Gate(fp.root, {**fp.gate_cfg, **cfg}, fp.pipeline_cfg, slot=slot)
+
+
+def decisions(e, root, case=None):
+    rows = e.core.rows(Path(root) / "shared" / "decisions.jsonl")
+    return [r for r in rows if case is None or r["case"] == case]
+
+
+FIX = {"apps/web/src/team.js": "export const save = 'ok'\n",
+       "apps/web/src/team.test.js": 'test("renders", "src/team.js", "export")\n'
+                                    'test("old red on the tip", "src/gone.js", "x")\n'
+                                    'test("saves the team", "src/team.js", "save = \'ok\'")\n'}
+
+
+API_FIX = {"apps/api/src/route.js": "export const route = 'v2'\n",
+           "apps/api/src/route.test.js": 'test("route exists", "src/route.js", "route")\ntest("v2", "src/route.js", "v2")\n'}
+
+
+# ---- landing gate ----------------------------------------------------------------------------------------
+def sc_gate_lands_with_baseline_and_owning_package(e):
+    """Rows 72-74, 87: tests run in the owning package via a JSON report; a test red on the tip is excluded; scoped tiers."""
+    fp = e.fake()
+    sha = fp.candidate(e.core, "C1", FIX)
+    lg, g = gate(e, fp)
+    out = g.land_one("C1")
+    row = decisions(e, fp.root, "C1")[-1]
+    check(out == "landed", f"good repair lands, got {out}: {row.get('reasons')}")
+    check(fp.git("rev-parse", "audit-fix-landing") == row["tip"], "landing branch moved to the landed tip")
+    check(lg.GATE_TRAILER in fp.git("log", "-1", "--format=%B", "audit-fix-landing"), "landing commit carries the gate trailer")
+    check(row["checks"]["preexisting_failures"]["web"] == 1, f"the red-on-tip test is excluded, not charged: {row['checks']}")
+    check(row["checks"]["before_fix"]["failed"] and not row["checks"]["after_fix"]["failed"], "fails before, passes after")
+    tests = fp.calls("test")
+    check(tests and all(c["cwd"].endswith("apps/web") for c in tests), "every test run in the owning package directory")
+    check(any("--related" in c["argv"] for c in tests), "related tests, not a whole-suite run")
+    check(e.core.Pipeline(fp.root).lease("C1")["state"] == "landed", "lease landed")
+    check(e.core.Pipeline(fp.root).recheck()["cases"]["C1"]["state"] == "landed", "awaits its browser recheck")
+    check(row["work_commit"] == sha and row["review"]["verdict"] == "approve", "reviewer approved, decision logged")
+    check(not (fp.root / "shared" / "candidates" / "C1.json").exists(), "candidate archived")
+
+
+def sc_gate_regression_proof_and_flake(e):
+    """Row 87: one flake rerun; a test that passes without the fix proves nothing."""
+    fp = e.fake()
+    no_proof = {"apps/web/src/team.js": "export const save = 'ok' // tidy\n",
+                "apps/web/src/team.test.js": FIX["apps/web/src/team.test.js"].replace("save = 'ok'", "export const")}
+    fp.candidate(e.core, "R1", no_proof)
+    _, g = gate(e, fp)
+    check(g.land_one("R1") == "rejected", "a test that passes without the change is no regression proof")
+    check(any("none of the added/changed tests fails" in r for r in decisions(e, fp.root, "R1")[-1]["reasons"]), "named reason")
+    check(e.core.Pipeline(fp.root).lease("R1")["attempts"] == 1, "a real rejection is charged")
+    fp.git("update-ref", "refs/heads/audit-fix-work", fp.pin)
+    flaky = dict(FIX)
+    flaky["apps/web/src/team.test.js"] = FIX["apps/web/src/team.test.js"] + 'test("timing", "src/team.js", "FLAKY")\n'
+    fp.candidate(e.core, "F1", flaky)
+    out = g.land_one("F1")
+    row = decisions(e, fp.root, "F1")[-1]
+    check(out == "landed", f"a test that fails once and passes on the rerun is flaky, not a rejection: {row['reasons']}")
+
+
+def sc_gate_static_rules(e):
+    """Rows 59, 67, 69, 111: test-only without proof, undeclared files, removed assertions, destructive migrations,
+    verify-first evidence that does not match the handoff."""
+    fp = e.fake()
+    _, g = gate(e, fp)
+    fp.candidate(e.core, "S1", {"apps/web/src/team.test.js": FIX["apps/web/src/team.test.js"]})
+    g.land_one("S1")
+    check(any("test-only" in r for r in decisions(e, fp.root, "S1")[-1]["reasons"]), "test-only without a no_change_proof")
+    fp.git("update-ref", "refs/heads/audit-fix-work", fp.pin)
+    fp.candidate(e.core, "S2", {**FIX, "apps/api/src/route.js": "export const route = 'v2'\n"}, declared=list(FIX))
+    g.land_one("S2")
+    check(any("did not declare" in r for r in decisions(e, fp.root, "S2")[-1]["reasons"]), "undeclared file swept in")
+    fp.git("update-ref", "refs/heads/audit-fix-work", fp.pin)
+    weak = {"apps/web/src/team.js": FIX["apps/web/src/team.js"],
+            "apps/web/src/team.test.js": 'test("renders", "src/team.js", "export")\n'
+                                         'test("saves the team", "src/team.js", "save = \'ok\'")\n'
+                                         "expect(x).toBeTruthy()\n"}
+    fp.candidate(e.core, "S3", weak)
+    reasons = decisions(e, fp.root, "S3")[-1]["reasons"] if g.land_one("S3") else []
+    check(any("weakening" in r for r in reasons), f"weak assertion refused: {reasons}")
+    fp.git("update-ref", "refs/heads/audit-fix-work", fp.pin)
+    mig = {**FIX, "apps/api/src/migrations/0002_drop.sql": "ALTER TABLE teams DROP COLUMN name;\n",
+           "apps/api/src/migrations/migration.test.js": 'test("migrates", "src/route.js", "route")\n'}
+    fp.candidate(e.core, "S4", mig, needs_migration=True)
+    g.land_one("S4")
+    reasons = decisions(e, fp.root, "S4")[-1]["reasons"]
+    check(any("not additive" in r and "DROP" in r for r in reasons), f"destructive migration refused: {reasons}")
+    fp.git("update-ref", "refs/heads/audit-fix-work", fp.pin)
+    fp.candidate(e.core, "S5", FIX)
+    cand = e.core.rj(fp.root / "shared/candidates/S5.json", {})
+    cand["recheck_evidence"]["viewport"] = "390x844"
+    e.core.wj(fp.root / "shared/candidates/S5.json", cand)
+    g.land_one("S5")
+    check(any("verify-first" in r and "viewport" in r for r in decisions(e, fp.root, "S5")[-1]["reasons"]),
+          "evidence on another viewport than the recheck's is refused before any test runs")
+    check(not fp.calls("test"), "static rejections cost no test run")
+
+
+def sc_gate_infra_parked_not_charged(e):
+    """Rows 75, 86: rc 137 and a runner exit without a report are infrastructure: parked with backoff, never charged."""
+    fp = e.fake()
+    _, g = gate(e, fp)
+    for case, marker in (("I1", "OOM_ME"), ("I2", "NO_REPORT")):
+        fp.git("update-ref", "refs/heads/audit-fix-work", fp.pin)
+        fp.candidate(e.core, case, {**FIX, "apps/web/src/team.js": f"export const save = 'ok' // {marker}\n"})
+        out = g.land_one(case)
+        cand = e.core.rj(fp.root / f"shared/candidates/{case}.json", {})
+        check(out == "infra-parked" and cand.get("infra") == 1 and cand["next_gate_at"] > time.time(),
+              f"{marker}: parked with backoff, got {out}")
+        check(e.core.Pipeline(fp.root).lease(case)["attempts"] == 0, f"{marker}: not charged")
+    lg, g = gate(e, fp, max_infra_parks=2)
+    g.land_one("I1")
+    check(decisions(e, fp.root, "I1")[-1]["decision"] == "rejected", "after max_infra_parks the attempt is charged so the queue drains")
+
+
+def sc_gate_typecheck_and_boot(e):
+    """Row 79: a change the typecheck accepts but the runtime cannot load is refused by the boot check."""
+    fp = e.fake()
+    fp.candidate(e.core, "B1", {**FIX, "apps/web/src/team.js": "export const save = 'ok' // BOOT_FAIL\n"})
+    _, g = gate(e, fp)
+    g.land_one("B1")
+    row = decisions(e, fp.root, "B1")[-1]
+    check(row["checks"]["typecheck"]["web"] == "passed" and "boot failed in web" in row["reasons"][0], f"boot refused: {row['reasons']}")
+
+
+def sc_gate_review_fix_in_place(e):
+    """Rows 62, 76, 88: owner rules and the file:line rule in the reviewer prompt; a fixable rejection gets ONE review-fix
+    turn in place, then the mechanical gates again and no second review round."""
+    fp = e.fake()
+    fp.candidate(e.core, "V1", FIX)
+    fp.queue("reviewer-queue.json", [{"verdict": "reject", "fixable": True, "reasons": ["assert the saved name too"]}])
+    fp.queue("fix-queue.json", [[{"path": "apps/web/src/team.test.js", "append": 'test("name kept", "src/team.js", "save")\n'}]])
+    _, g = gate(e, fp)
+    out = g.land_one("V1")
+    rows = [r["decision"] for r in decisions(e, fp.root, "V1")]
+    check(out == "landed-after-review-fix", f"review-fixed candidate lands: {rows}")
+    check(rows == ["review-fix-started", "landed-after-review-fix"], f"one review round: {rows}")
+    prompts = fp.prompts("reviewer")
+    check(len(prompts) == 1, "the reviewer is asked once")
+    check("last-write-wins on save" in prompts[0] and "file:line" in prompts[0], "owner rules and the file:line rule reach the reviewer")
+    check("assert the saved name too" in fp.prompts("fix")[0], "the fix turn gets the findings")
+    check("name kept" in fp.git("show", "audit-fix-landing:apps/web/src/team.test.js"), "the fix landed with the repair")
+    fp.git("update-ref", "refs/heads/audit-fix-work", fp.pin)
+    fp.candidate(e.core, "V2", API_FIX)
+    fp.queue("reviewer-queue.json", [{"verdict": "reject", "fixable": False, "reasons": ["wrong dialog"]}])
+    check(g.land_one("V2") == "rejected", "a non-fixable rejection is a rejection")
+
+
+def sc_gate_no_change_routes(e):
+    """Rows 55-57: a test-only commit with a no_change_proof whose tests pass on the tip lands and closes (or, in the loop,
+    goes to a browser recheck); a test that fails on the tip means the defect reproduces."""
+    fp = e.fake()
+    _, g = gate(e, fp)
+    passing = {"apps/web/src/team.test.js": FIX["apps/web/src/team.test.js"].replace("save = 'ok'", "save")}
+    fp.candidate(e.core, "N1", passing, no_change_proof={"items": ["passes on the tip"]})
+    check(g.land_one("N1") == "landed-no-change", "outside the loop: closed as passed")
+    check(e.core.Pipeline(fp.root).recheck()["cases"]["N1"]["state"] == e.core.CNR, "closed: could not reproduce")
+    fp.candidate(e.core, "N2", {"apps/web/src/extra.test.js": 'test("x", "src/team.js", "save")\n'},
+                 no_change_proof={"items": [1]}, lease={"converge": True})
+    check(g.land_one("N2") == "recheck-without-change", "inside the loop: routed to a browser recheck")
+    fp.candidate(e.core, "N3", {"apps/web/src/n3.test.js": 'test("y", "src/team.js", "save = \'ok\'")\n'},
+                 no_change_proof={"items": [1]})
+    check(g.land_one("N3") == "rejected" and "reproduces" in decisions(e, fp.root, "N3")[-1]["reasons"][0],
+          "a proof test that fails on the tip: the defect reproduces")
+
+
+def sc_gate_two_slots(e):
+    """Row 77: two slots with disjoint packages; slot 2 yields to an idle slot 1; a slot whose base moved replays its
+    tested change onto the new tip under the landing lock."""
+    fp = e.fake()
+    api = API_FIX
+    fp.candidate(e.core, "W1", FIX)
+    fp.git("update-ref", "refs/heads/audit-fix-work", fp.pin)
+    fp.candidate(e.core, "A1", api)
+    _, g1 = gate(e, fp, slot=1)
+    _, g2 = gate(e, fp, slot=2, slot_yield_s=3600)
+    g1.write_slot(None, [])
+    check(g2.claim() is None, "slot 2 leaves new work to an idle slot 1")
+    check(g1.claim() == "W1", "slot 1 takes the oldest")
+    _, g2 = gate(e, fp, slot=2)
+    check(g2.claim() == "A1", "slot 2 takes a candidate in a disjoint package")
+    base = g2.prep()
+    g2.prep = lambda: base   # slot 2 checked A1 on the old tip while slot 1 landed W1 (the race, made deterministic)
+    check(g1.land_one("W1") == "landed", "slot 1 lands first")
+    check(g2.land_one("A1") == "landed", "slot 2 replays its tested change onto the moved tip")
+    msg = fp.git("log", "-1", "--format=%B", "audit-fix-landing")
+    check("Gate-Slot: 2" in msg and "replayed onto" in msg, "replay recorded")
+    check(fp.git("show", "audit-fix-landing:apps/web/src/team.js").startswith("export const save = 'ok'"), "slot 1's landing kept")
+    (g1.slots_dir / "1.json").unlink(missing_ok=True)
+
+
+def sc_gate_stop_between_cases(e):
+    """Row 78: SIGTERM never stops the gate inside a case; it finishes the case and exits before the next."""
+    fp = e.fake()
+    fp.candidate(e.core, "T1", FIX)
+    fp.git("update-ref", "refs/heads/audit-fix-work", fp.pin)
+    fp.candidate(e.core, "T2", {"apps/api/src/route.js": "export const route = 'v2'\n",
+                                "apps/api/src/route.test.js": 'test("v2", "src/route.js", "v2")\n'})
+    os.utime(fp.root / "shared/candidates/T2.json", (time.time() + 5, time.time() + 5))
+    env = {**os.environ, "STUB_TEST_SLEEP": "0.4", "PYTHONPATH": str(e.bindir)}
+    proc = subprocess.Popen([sys.executable, str(e.bindir / "landing_gate.py"), "--root", str(fp.root), "land"], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    slot = fp.root / "shared/gate-slots/1.json"
+    t0 = time.time()
+    while time.time() - t0 < 30 and (e.core.rj(slot, {}).get("case") != "T1"):
+        time.sleep(0.05)
+    time.sleep(0.3)
+    proc.send_signal(signal.SIGTERM)
+    out = proc.communicate(timeout=120)[0]
+    check(proc.returncode == 0, f"clean exit: {out[-600:]}")
+    check([r["decision"] for r in decisions(e, fp.root, "T1")] == ["landed"], f"the case in flight finished: {out[-600:]}")
+    check(not decisions(e, fp.root, "T2") and (fp.root / "shared/candidates/T2.json").exists(), "the next case waits")
+
+
+def sc_gate_conflict_and_foreign_landings(e):
+    """Row 70: only the gate lands (a hand merge is listed); a conflict with the tip is requeued once, refunded."""
+    fp = e.fake()
+    lg, g = gate(e, fp)
+    fp.candidate(e.core, "X1", FIX)
+    wt = fp.root / "hand"
+    fp.git("worktree", "add", "-q", str(wt), "audit-fix-landing")
+    fp.write({"apps/web/src/team.js": "export const save = 'hand'\n"}, wt)
+    subprocess.run(["git", "-C", str(wt), "commit", "-qam", "hand merge"], check=True, capture_output=True)
+    check(g.foreign_landings(fp.pin) == [fp.git("rev-parse", "audit-fix-landing")], "a hand merge is listed")
+    check(g.land_one("X1") == "requeued", "a conflict with the tip is requeued")
+    ls = e.core.Pipeline(fp.root).lease("X1")
+    check(ls["state"] == "new" and ls["attempts"] == 0 and ls["requeues"] == 1, "refunded, once")
+
+
+# ---- recheck runner -----------------------------------------------------------------------------------
+def runner(e, fp, **cfg):
+    rr = e.mod("recheck_runner")
+    return rr, rr.Runner(fp.root, {**fp.recheck_setup(), **cfg}, fp.pipeline_cfg)
+
+
+def landed(e, p, case, kind=None, **lease):
+    p.save_lease(case, {"state": "landed", "attempts": 1, **lease})
+    e.core.wj(p.handoffs / f"{case}.json", {"case": {"case_id": case, "result": {"role": "admin", "route": "/teams",
+              "viewport": "1280x720", "steps": ["open /teams"], "expected": "saves"}}})
+    p.set_recheck(case, state="landed", landed_ts=time.time(), **({"kind": kind} if kind else {}))
+
+
+def sc_recheck_normal_hold_release_and_neighbors(e):
+    """Hold landed cases until the batch threshold; one neighbor per touched unit; a failing neighbor gets a regression
+    lease (row 112); a stalled check is rerun, never counted (row 80); a no-change failure says it reproduces."""
+    fp = e.fake()
+    _, r = runner(e, fp)
+    p = r.p
+    try:
+        landed(e, p, "A")
+        check("held" in r.tick() and not fp.checked(), "one landed case waits for the batch threshold")
+        landed(e, p, "B", kind="no-change")
+        landed(e, p, "C")
+        fp.plan_checks({"A": "passed", "B": "failed", "C": "stall", "N1": "failed", "N3": "passed"})
+        out = r.tick()
+        checked = {c["case"] for c in fp.checked()}
+        check(checked >= {"A", "B", "C", "N1", "N3"} and "N2" not in checked, f"batch + one neighbor per unit: {checked}")
+        check(all(c["prompt_has_rules"] for c in fp.checked()), "the checker prompt carries the checker rules")
+        st = p.recheck()["cases"]
+        check(st["A"]["state"] == "repaired", f"pass -> repaired: {out}")
+        check(p.lease("B")["state"] == "new" and "REPRODUCES" in p.handoff("B")["note"], "no-change failure reproduces")
+        check(p.handoff("B")["case"]["result"]["actual"] == "still broken", "the fresh failing result is the next handoff")
+        check(st["C"]["state"] == "landed" and not st["C"].get("rechecks"), "a stall is rerun next batch, never counted")
+        check(p.lease("N1").get("regression") and p.lease("N1")["state"] == "new", "failing neighbor -> regression lease")
+        check("N1" in e.core.rj(p.tracked, {}).get("cases", []), "the regression lease is tracked")
+    finally:
+        fp.stop_lanes()
+
+
+def sc_recheck_rounds_runner(e):
+    """Rows 89-91: frozen-tip sweep over two lanes, failures held then released, passes carried, the next sweep covers
+    open cases plus one neighbor of the unit a repair touched."""
+    fp = e.fake()
+    _, r = runner(e, fp)
+    p = r.p
+    try:
+        for c in ("O1", "O2", "O3"):
+            landed(e, p, c)
+        r.start_final(["O1", "O2", "O3"])
+        fp.plan_checks({"O1": "passed", "O2": "failed", "O3": "stall"})
+        out = r.tick()
+        fr = p.final()
+        check(fr["round"] == 1 and fr["phase"] == "fix", f"sweep 1 ends in the fix phase: {out}")
+        check({c["lane"] for c in fp.checked()} == {"1", "2"}, "the sweep used both lanes")
+        check(p.lease("O2")["state"] == "new" and p.lease("O2")["final_pass"], "held failure released into repair")
+        check("O3" in fr["stalls"] and "O3" not in fr.get("unverifiable", {}), "first stall: rerun next sweep")
+        new = fp.git("commit-tree", "audit-fix-landing^{tree}", "-p", "audit-fix-landing", "-m", "land audit-fix/O2")
+        fp.git("update-ref", "refs/heads/audit-fix-landing", new)   # O2's repair lands: a new tip
+        p.save_lease("O2", {**p.lease("O2"), "state": "landed"})
+        p.set_recheck("O2", state="landed", landed_ts=time.time())
+        (fp.state / "checked.jsonl").unlink()
+        fp.plan_checks({"O2": "passed", "O3": "passed", "N1": "failed"})
+        r.tick()
+        checked = sorted(c["case"] for c in fp.checked())
+        check(checked == ["N1", "O2", "O3"], f"sweep 2: open cases + the touched unit's neighbor only, O1 carried: {checked}")
+        fr = p.final()
+        check(fr["passed"]["O1"]["round"] == 1 and fr["passed"]["O2"]["round"] == 2, "passes carried across builds")
+        check(p.lease("N1").get("regression") and "SUSPECTED REGRESSION" in p.handoff("N1")["note"], "regressed neighbor queued")
+    finally:
+        fp.stop_lanes()
+
+
+def sc_recheck_broken_stack_is_infra(e):
+    """Row 58: failures seen on a stack that broke during the window, or a stack that never came up, are stalls."""
+    fp = e.fake()
+    _, r = runner(e, fp, lanes=[1])
+    p = r.p
+    try:
+        for c in ("A", "B", "C"):
+            landed(e, p, c)
+        fp.plan_checks({"A": "passed", "B": "failed", "C": "failed", "__break_stack__": True})
+        r.tick()
+        st = p.recheck()["cases"]
+        check(st["A"]["state"] == "repaired", "a pass stands")
+        check(st["B"]["state"] == "landed" and p.lease("B")["state"] == "landed", "failure on a broken stack is not a verdict")
+        fp.stop_lanes()
+        r.cfg["batch"]["min"] = 1
+        res = r.run_window(1, r.tip(), ["B"])
+        check(not res["verdicts"] and "not healthy" in res["stalled"]["B"], "a stack that does not come up checks nothing")
+    finally:
+        fp.stop_lanes()
+
+
+def sc_recheck_memory_sustained_and_triage(e):
+    """Row 81: one low memory poll never aborts; 60 s of continuous low readings does. Row 66: triage first."""
+    rr = e.mod("recheck_runner")
+    samples = iter([1000, 9000, 1000, 1000, 1000])
+    w = rr.MemWatch(6500, 60, lambda: next(samples))
+    check(not w.low(0) and not w.low(10), "a single low sample, then recovery")
+    check(not w.low(20) and not w.low(50), "low for 30 s is not sustained")
+    check(w.low(81), "low for 61 s is sustained")
+    fp = e.fake()
+    _, r = runner(e, fp, lanes=[1], batch={"min": 1, "max": 20, "wait_s": 900})
+    p = r.p
+    try:
+        p.save_lease("Q", {"state": "new", "attempts": 0})
+        check(r.triage() == ["Q"], "queued, never-landed case goes to the tip first")
+        fp.plan_checks({"Q": "passed"})
+        r.tick()
+        check(p.recheck()["cases"]["Q"]["state"] == e.core.CNR, "already passing on the tip: closed as passed")
+    finally:
+        fp.stop_lanes()
+
+
+# ---- lane stack and fixture kit ----------------------------------------------------------------------
+def sc_lane_stack_hooks(e):
+    """lane-stack.sh: per-lane ports, start proves the build, start is idempotent, stop kills by PID."""
+    fp = e.fake()
+    fp.recheck_setup()
+    ls = ["bash", str(e.bindir / "lane-stack.sh")]
+    run = lambda *a: subprocess.run([*ls, *a], capture_output=True, text=True)
+    try:
+        check(run("origin", "3").stdout.strip() == "http://127.0.0.1:20030", "lane 3's ports come from its number")
+        check(run("start", "3", fp.pin).returncode == 0, "start")
+        check(run("health", "3", fp.pin).returncode == 0, "healthy at the tip")
+        check(run("health", "3", "0" * 40).returncode != 0, "health proves the build: another tip is unhealthy")
+        pid = int((fp.root / "lanes/3/state/pids").read_text().split()[0])
+        out = run("start", "3", fp.pin)
+        check(out.returncode == 0 and "already serving" in out.stderr, "start on a healthy stack is a no-op")
+        check(run("stop", "3").returncode == 0 and run("health", "3", fp.pin).returncode != 0, "stopped")
+        try:
+            os.kill(pid, 0)
+            time.sleep(1.5)
+            os.kill(pid, 0)
+            alive = True
+        except OSError:
+            alive = False
+        check(not alive, "the stack's processes are gone (killed by PID)")
+    finally:
+        fp.stop_lanes()
+
+
+def sc_fixture_kit_contract(e):
+    """Phase 0: idempotent provisioners (run twice), probes through the app, explicit gaps; a bundle whose probe or
+    second provisioner run fails is never recorded ready."""
+    kit = e.mod("fixture_kit")
+    root = e.tmp / "fx"
+    root.mkdir()
+    cfg = {"identities": {"admin": {"provisioner": "touch admin.made", "probe": "test -f admin.made", "revision": "r2"}},
+           "bundles": {"teams": {"provisioner": "touch teams.made", "probe": "test -f teams.made", "revision": "r2",
+                                 "notes": "kit/FIXTURES.md#teams"},
+                       "payments": {"missing": "no sandbox", "affected_case_ids": ["PAY-01"]}},
+           "smoke": [{"role": "admin", "route": "/teams", "cmd": "test \"$FIXTURE_ROUTE\" = /teams"}]}
+    rec, errors = kit.Kit(root, cfg, lane=4, origin="http://127.0.0.1:20040").readiness()
+    check(not errors, f"ready: {errors}")
+    check(rec["identities"]["admin"] == {"probe": "ok", "revision": "r2"} and rec["fixture_bundles"]["teams"]["status"] == "ready",
+          "record shape for record-readiness")
+    check(rec["fixture_bundles"]["payments"]["affected_case_ids"] == ["PAY-01"], "an explicit gap")
+    check(rec["stacks"] == ["http://127.0.0.1:20040"] and rec["smoke"][0]["status"] == "passed", "stack and smoke")
+    cfg["bundles"]["teams"]["provisioner"] = "test ! -f once && touch once"
+    rec, errors = kit.Kit(root, cfg).readiness()
+    check("teams" not in rec["fixture_bundles"] and any("run 2 failed" in x for x in errors), "not idempotent: not ready")
+    (root / "admin.made").unlink()
+    check(kit.Kit(root, cfg).probe() == {"admin": "re-provisioned"}, "a failing identity is re-provisioned at the boundary")
+
+
+# ---- supervision scripts -------------------------------------------------------------------------------
+def stub_path(e, extra: dict) -> dict:
+    """A PATH with stub systemctl/journalctl/loginctl/flock that log their argv to $STUB_LOG."""
+    d = e.tmp / "stub-path"
+    d.mkdir(exist_ok=True)
+    scripts = {
+        "systemctl": 'echo "systemctl $*" >> "$STUB_LOG"\n'
+                     'if [ "$2" = is-active ]; then grep -qx "$3" "$STUB_ACTIVE" 2>/dev/null && echo active || echo inactive; fi\n',
+        "journalctl": 'cat "$STUB_JOURNAL" 2>/dev/null\n',
+        "loginctl": 'echo "Linger=yes"\n',
+        "flock": 'exit 0\n',
+        "free": 'echo "Mem: 1 1 1"\n',
+        **extra}
+    for name, body in scripts.items():
+        (d / name).write_text("#!/bin/bash\n" + body)
+        (d / name).chmod(0o755)
+    return {**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "STUB_LOG": str(e.tmp / "stub.log"),
+            "STUB_ACTIVE": str(e.tmp / "active"), "STUB_JOURNAL": str(e.tmp / "journal.jsonl")}
+
+
+def sc_watchdog_one_pass_wires(e):
+    """Rows 34, 53, 94: a down pipeline timer is restarted (the overseer timer too, until run-complete); another
+    program's crash loop on a shared host is ignored; this run's crash loop starts the overseer."""
+    root = e.tmp / "wd"
+    (root / "shared").mkdir(parents=True)
+    e.core.wj(root / "pipeline.json", {"unit_prefix": "P", "disk": {"linux_stop_gb": 0, "host_stop_gb": 0},
+                                       "timers": ["repair", "overseer"]})
+    env = stub_path(e, {})
+    (e.tmp / "active").write_text("P-repair.timer\n")
+    t = int(time.time() * 1e6)
+    tb = ["Traceback (most recent call last):", '  File "/x/recheck_runner.py", line 9, in tick', "KeyError: 'cases'"]
+
+    def journal(unit):
+        rows = []
+        for i in range(3):
+            rows += [{"MESSAGE": m, "_SYSTEMD_USER_UNIT": unit, "__REALTIME_TIMESTAMP": str(t - 60_000_000 + i * 1000 + j)}
+                     for j, m in enumerate(tb)]
+            rows.append({"MESSAGE": f"{unit}: Failed with result 'exit-code'.", "__REALTIME_TIMESTAMP": str(t - 50_000_000 + i)})
+        return "\n".join(json.dumps(r) for r in rows) + "\n"
+
+    (e.tmp / "journal.jsonl").write_text(journal("other-app-sync.service"))
+    run = lambda: subprocess.run([sys.executable, str(e.bindir / "watchdog_wires.py")], env={**env, "AUDIT_RUNNER_ROOT": str(root)},
+                                 capture_output=True, text=True, timeout=60)
+    out = run()
+    log = (e.tmp / "stub.log").read_text()
+    check("start P-overseer.timer" in log and "start P-repair.timer" not in log, f"down timer restarted: {out.stdout}{out.stderr}")
+    check("crash-loop" not in out.stdout, f"another program's crash loop is not this run's: {out.stdout}")
+    (e.tmp / "journal.jsonl").write_text(journal("P-recheck.service"))
+    out = run()
+    check("crash-loop: started the overseer" in out.stdout, f"this run's crash loop starts the overseer: {out.stdout}{out.stderr}")
+    (e.tmp / "stub.log").write_text("")
+    e.core.wj(root / "shared/run-complete.json", {"ts": time.time()})
+    out = run()
+    check("run complete" in out.stdout and "start" not in (e.tmp / "stub.log").read_text(), "after run-complete the wires idle")
+
+
+def sc_memguard_never_kills_a_main_process(e):
+    """Row 50: the memory guard kills the largest child, never a unit's main process, and nothing above the line."""
+    mg = e.mod("memguard")
+    procs = [("x-repairturn-1.service", 10, 5000, True), ("x-repairturn-1.service", 11, 1200, False),
+             ("x-gatecheck-2.service", 20, 2600, False), ("x-gatecheck-2.service", 21, 300, False)]
+    check(mg.pick_victim(procs, 2000, 3000, 700) == ("x-gatecheck-2.service", 20, 2600), "largest child, not the 5 GB main")
+    check(mg.pick_victim(procs, 4000, 3000, 700) is None, "above the line nothing is killed")
+    check(mg.pick_victim([("u", 1, 9000, True)], 100, 3000, 700) is None, "only a main process: kill nothing")
+
+
+def sc_overseer_report_is_verified(e):
+    """Row 97: an overseer run that writes no report line with a verdict is itself an ALERT."""
+    root = e.tmp / "ov"
+    (root / "shared").mkdir(parents=True)
+    (root / "bin").mkdir()
+    for f in ("pipeline_core.py", "overseer-prompt.md"):
+        (root / "bin" / f).write_text((e.bindir / f).read_text())
+    env = {**stub_path(e, {}), "AUDIT_RUNNER_ROOT": str(root), "AUDIT_UNIT_PREFIX": "P"}
+    run = lambda cmd: subprocess.run(["bash", str(e.bindir / "overseer.sh")], env={**env, "OVERSEER_CMD": cmd},
+                                     capture_output=True, text=True, timeout=120)
+    run("cat > /dev/null")
+    check("verdict=MISSING" in (root / "shared/overseer.log").read_text(), "no report: logged as MISSING")
+    check("wrote no valid report" in (root / "shared/ALERT").read_text(), "and ALERTed")
+    (root / "shared/ALERT").unlink()
+    good = (f"{sys.executable} -c \"import re,sys; rid=re.search(r'ov-[0-9]{{8}}T[0-9]{{6}}', sys.stdin.read()).group(0); "
+            f"open('{root}/shared/overseer.log','a').write('t ' + rid + ' REPORT verdict=PROGRESSING\\\\n')\"")
+    run(good)
+    check(not (root / "shared/ALERT").exists(), f"a valid report raises nothing: {(root / 'shared/overseer.log').read_text()[-400:]}")
+
+
+def sc_install_units_and_deploy_kit(e):
+    """Rows 100-101: units render with no placeholder left (gate slots stop between cases); a kit change installs only
+    after its replay test passes on the staging copy, with a verified backup named in ops-notes."""
+    home = e.tmp / "home"
+    env = {**stub_path(e, {}), "HOME": str(home), "USER": "u"}
+    r = subprocess.run(["bash", str(e.bindir / "install-units.sh"), "/srv/run", "P", "/srv/run/bin/repair", "/srv/run/bin/lane-stack.sh run",
+                        "/srv/run/bin/boot", "/srv/run/model.env"], env=env, capture_output=True, text=True)
+    check(r.returncode == 0, r.stderr)
+    units = {p.name: p.read_text() for p in (home / ".config/systemd/user").iterdir()}
+    left = [n for n, t in units.items() if "@ROOT@" in t or "@PREFIX@" in t or "@REPAIR_CMD@" in t]
+    check(not left and "P-gate@.service" in units and "P-recheck.timer" in units, f"rendered: {sorted(units)} {left}")
+    check("KillMode=mixed" in units["P-gate@.service"], "a gate stop reaches the gate only, never its child check")
+    check("enable --now P-recheck.timer" in (e.tmp / "stub.log").read_text(), "the recheck timer is enabled")
+    import shutil
+    stage = e.tmp / "stage"
+    shutil.copytree(e.bindir, stage, ignore=shutil.ignore_patterns("__pycache__", ".replay.log"))
+    root = e.tmp / "run"
+    (root / "bin").mkdir(parents=True)
+    (root / "bin/pipeline_core.py").write_text("# old\n")
+    denv = {**os.environ, "REPLAY_TEST_ARGS": "-k sc_attempt_caps"}
+    d = subprocess.run(["bash", str(e.bindir / "deploy-kit.sh"), str(stage), str(root), "test"], env=denv, capture_output=True, text=True)
+    check(d.returncode == 0, d.stderr + d.stdout)
+    note = (root / "shared/ops-notes.md").read_text()
+    bak = note.split("Undo: cp -pR ")[1].split("/. ")[0]
+    check((Path(bak) / "pipeline_core.py").read_text() == "# old\n", "the replaced file is in the named backup")
+    check(os.access(root / "bin/landing_gate.py", os.X_OK), "exec bits kept")
+    (stage / "pipeline_core.py").write_text("def broken(:\n")
+    d = subprocess.run(["bash", str(e.bindir / "deploy-kit.sh"), str(stage), str(root)], env=denv, capture_output=True, text=True)
+    check(d.returncode != 0 and "nothing installed" in d.stderr, "a failing replay test installs nothing")
+    check("def broken" not in (root / "bin/pipeline_core.py").read_text(), "live copy untouched")
+    (stage / "._pipeline_core.py").write_text("x")
+    d = subprocess.run(["bash", str(e.bindir / "deploy-kit.sh"), str(stage), str(root)], env=denv, capture_output=True, text=True)
+    check(d.returncode != 0 and "macOS metadata" in d.stderr, "resource-fork files refused")
+
+
+SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_proof_and_flake, sc_gate_static_rules,
+             sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
+             sc_gate_no_change_routes, sc_gate_two_slots, sc_gate_stop_between_cases, sc_gate_conflict_and_foreign_landings,
+             sc_recheck_normal_hold_release_and_neighbors, sc_recheck_rounds_runner, sc_recheck_broken_stack_is_infra,
+             sc_recheck_memory_sustained_and_triage, sc_lane_stack_hooks, sc_fixture_kit_contract,
+             sc_watchdog_one_pass_wires, sc_memguard_never_kills_a_main_process, sc_overseer_report_is_verified,
+             sc_install_units_and_deploy_kit]
