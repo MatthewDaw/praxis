@@ -59,6 +59,9 @@ Speed targets are the owner's per-page numbers (`pipeline.json` `speed_targets`)
 real browser on the lane stack, before and after. A real product change is required (render path, data fetching,
 the shared shell); a timeout or test change is not a fix. Speed work gets at most two rounds per case unless the
 owner says otherwise; then it is an owner question with the measured numbers, never a silent "exhausted".
+The checker judges a page against its owner target, not a scenario's generic budget (`prompts/checker-rules.md`). A
+speed failure already judged against a generic budget is re-judged from its measured loads with
+`pipeline_core.py rejudge-speed CASE --loads ...`: every load within the page's target closes it as passed.
 
 ## Owner decisions: the mechanism
 

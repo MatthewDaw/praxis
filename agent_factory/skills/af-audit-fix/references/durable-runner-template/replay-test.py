@@ -121,9 +121,96 @@ def sc_verify_first(e):
     check(p.lease("V")["attempts"] == 1 and "verify-first" in p.lease("V")["last_note"], "charged with the reason")
     shot = e.tmp / "after.png"
     shot.write_bytes(b"png")
-    res["recheck_evidence"] = {"steps": ["open /teams", "save"], "observed": "saved", "passed": True, "evidence": [str(shot)]}
+    res["recheck_evidence"] = {"role": "admin", "steps": ["open /teams", "save"], "observed": "saved", "expected": "Team saves",
+                               "passed": True, "evidence": [str(shot)]}
     check(p.on_writer_result("V", res, e.tmp) == "candidate", "passing evidence: candidate")
     check((p.candidates / "V.json").exists(), "candidate file written")
+
+
+def sc_verify_first_verbatim(e):
+    """Incident 111: verify-first replays the handoff's role, viewport, every step and the whole expected text."""
+    p = e.pipeline(speed_targets={"/messages": 2.5})
+    shot = e.tmp / "after.png"
+    shot.write_bytes(b"png")
+    hand = {"case": {"result": {"role": "coach", "viewport": "390x844", "route": "/club/messages",
+                                "steps": ["model: fast", "Open /club/messages", "Click Compose", "Send to Team A"],
+                                "expected": "Compose opens; the message is sent and shown in the thread"}}}
+    good = {"role": "Coach", "viewport": "390x844", "passed": True, "evidence": [str(shot)],
+            "steps": [{"step": "1. open /club/messages", "observed": "ok"}, {"step": "Click Compose", "observed": "ok"},
+                      {"step": "Send to Team A", "observed": "sent"}],
+            "expected": "Compose opens; the message is sent and shown in the thread"}
+    check(p.verify_first({"recheck_evidence": good}, e.tmp, hand) is None, "verbatim replay passes (model line dropped)")
+    for key, bad, word in (("role", "admin", "role"), ("viewport", "1440x900", "viewport"),
+                           ("steps", good["steps"][:2], "missing: Send to Team A"), ("expected", "it opens", "expected")):
+        why = p.verify_first({"recheck_evidence": {**good, key: bad}}, e.tmp, hand) or ""
+        check(word in why, f"wrong {key} must be refused, got {why!r}")
+    timed = {"case": {"result": {**hand["case"]["result"], "expected": "Messages content within 2 s"}}}
+    ev = {**good, "expected": "Messages content within 2 s"}
+    why = p.verify_first({"recheck_evidence": {**ev, "load_times_s": [1.2, 1.3]}}, e.tmp, timed) or ""
+    check("at least 3 loads" in why, f"two loads are not enough: {why!r}")
+    why = p.verify_first({"recheck_evidence": {**ev, "load_times_s": [1.2, 1.9, 1.3]}}, e.tmp, timed) or ""
+    check("75%" in why and "1.875" in why, f"1.9 s is over 75% of the owner's 2.5 s target: {why!r}")
+    check(p.verify_first({"recheck_evidence": {**ev, "load_times_s": [1.2, 1.8, 1.3]}}, e.tmp, timed) is None,
+          "every load at or under 75% of the page target passes")
+    e.core.wj(p.handoffs / "W.json", hand)
+    p.save_lease("W", {"state": "new", "converge": True})
+    res = {"changed_files": ["apps/web/src/C.tsx", "apps/web/src/C.test.tsx"], "recheck_evidence": {**good, "role": "admin"}}
+    check(p.on_writer_result("W", res, e.tmp) == "not-submitted", "the writer route checks against the handoff")
+
+
+def sc_missing_lease_is_queued(e):
+    """Incident 112: a failing check with no lease is never 'already in the pipeline'; it gets a regression lease."""
+    p = e.pipeline()
+    e.core.wj(p.tracked, {"cases": ["A"]})
+    p.set_recheck("N1", state="requeued")   # stale recheck-state must not read as in the pipeline
+    p.start_final_pass(["A"])
+    fr = p.final()
+    fr.update(phase="sweep", round=1, tip="tip1", run_cases=["A"], run_neighbors=["N1"])
+    e.core.wj(p.final_file, fr)
+    failing = {"role": "admin", "route": "/teams", "steps": ["Open /teams"], "expected": "Teams list"}
+    p.record_verdict("N1", "failed", "tip1", result=failing)
+    p.record_verdict("A", "passed", "tip1")
+    p.rounds_advance("tip1")
+    lease = p.lease("N1")
+    check(lease.get("state") == "new" and lease.get("regression") and lease.get("converge"), f"regression lease queued: {lease}")
+    check("N1" in e.core.rj(p.tracked, {})["cases"], "the regression joins the tracked set")
+    hand = p.handoff("N1")
+    check(hand["case"]["result"] == failing and "REGRESSION" in hand["note"], "handoff carries the failing result")
+    check(any(r["decision"] == "regression-lease" for r in e.core.rows(p.decisions)), "decision logged")
+    check(p.completion_blockers(), "the run cannot close over it")
+    e.lease(p, "R", state="running", attempts=1)
+    check(p.final_failed("R", "neighbor failed") == "already-in-pipeline", "a live lease is not queued twice")
+    check(p.lease("R")["state"] == "running" and p.lease("R")["attempts"] == 1, "live lease untouched")
+
+
+def sc_rejudge_speed_pass(e):
+    """Incident 113: a speed failure against a generic 2 s budget is re-judged against the page's 2.5 s target."""
+    p = e.pipeline(speed_targets={"/messages": 2.5, "/schedule": 2.0})
+    p.start_final_pass(["M", "S"])
+    for c, route in (("M", "/club/messages/compose"), ("S", "/club/schedule")):
+        e.lease(p, c, state="landed")
+        e.core.wj(p.handoffs / f"{c}.json", {"case": {"result": {"route": route, "expected": "content within 2 s"}}})
+    fr = p.final()
+    fr.update(phase="sweep", round=1, tip="tip1", run_cases=["M", "S"])
+    e.core.wj(p.final_file, fr)
+    p.record_verdict("M", "failed", "tip1")
+    check("M" in e.core.rj(p.held_file, {}), "held first")
+    why = p.rejudge_speed_pass("M", [2.04, 2.28, 2.11])
+    check(why and "2.5 s" in why, f"within the owner's target: closed ({why})")
+    check(p.final()["passed"]["M"]["build"] == "tip1" and "M" not in e.core.rj(p.held_file, {}), "carried pass, hold dropped")
+    check(p.recheck()["cases"]["M"]["state"] == "repaired" and p.lease("M")["state"] == "landed", "settled")
+    check(p.case_status("M", p.final(), p.recheck()["cases"]["M"], p.lease("M"), {}) == "passed", "counts as passed")
+    check(p.rejudge_speed_pass("S", [2.04, 2.28]) is None, "over the schedule target: not re-judged")
+    check(p.rejudge_speed_pass("M", [1.0], route="/club/roster") is None, "no target for the page: not re-judged")
+    check(p.speed_target("/club/league/messages") == 2.5 and p.speed_target("/teams") is None, "route regex lookup")
+
+
+def sc_checker_rules(e):
+    rules = e.pipeline(speed_targets={"/messages": 2.5}).checker_rules()
+    check("Settled-page rule" in rules and "networkidle" in rules, "settled-page rule")
+    check("Source-backed locations" in rules and "feature_absent" in rules, "source-backed locations")
+    check("`/messages` pass at 2.5 s" in rules and "{speed_targets}" not in rules, "operator's per-page targets rendered")
+    check("scenario's own budget" in e.pipeline().checker_rules(), "no targets configured: the scenario's budget")
 
 
 def sc_gate_mechanical(e):
@@ -341,7 +428,8 @@ def sc_tsc_slot(e):
 
 
 SCENARIOS = [sc_convergence_stop, sc_attempt_caps, sc_cannot_reproduce_closes, sc_no_change_in_loop_goes_to_recheck,
-             sc_verify_first, sc_gate_mechanical, sc_rounds_cycle, sc_later_failure_supersedes_pass,
+             sc_verify_first, sc_verify_first_verbatim, sc_missing_lease_is_queued, sc_rejudge_speed_pass,
+             sc_checker_rules, sc_gate_mechanical, sc_rounds_cycle, sc_later_failure_supersedes_pass,
              sc_converge_stall_never_unverifiable, sc_hands_on_stale_release, sc_writers_by_memory, sc_triage,
              sc_completion_guard, sc_crash_loop, sc_no_progress, sc_overseer_limits, sc_disk_wire, sc_tsc_slot]
 

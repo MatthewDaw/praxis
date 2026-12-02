@@ -115,9 +115,12 @@ Consolidation base is {base}. Only this new repair lane is writable for source.
 Handle only ordinary application defects. For security, authorization behavior, a migration, external providers, data or unknown product intent, write an exact blocked reason in {turn_dir}/handoff.md and stop.
 Inspect saved uncommitted changes before writing and preserve prior work. Check the latest consolidation source to see if this already landed. Preserve the latest owner requirements and related caller behavior. A confirmed historical URL that the owner replaced is superseded; report that rather than restoring retired UI. Add or update a focused test when it catches this defect. Do not touch review data, deployments, refs, commits, or other lanes.
 Report exact files, targeted verification, and the observable focused recheck to run after the coordinator lands.
-VERIFY FIRST: before ending, run this case's own recheck steps in a real browser against your patched lane and save the
-evidence under {turn_dir}; a change without that passing evidence is not ready for review. If you cannot reproduce the
-failure, change nothing and say so: could not reproduce counts as passed.
+VERIFY FIRST, VERBATIM: before ending, replay this case's own recheck steps in a real browser against your patched lane:
+the evidence's role and viewport, every step copied verbatim and performed in order (skip only "model: ..." lines),
+judged against the WHOLE expected text (every clause), not only the item you changed; save the evidence under
+{turn_dir}. A change without that passing evidence is not ready for review. Timing clauses pass only at 75% of the
+target or less, measured over at least 3 loads (the recheck stack is loaded). If you cannot reproduce the failure,
+change nothing and say so: could not reproduce counts as passed.
 Owner rules (binding; behavior they grant is correct): {OWNER_RULES.read_text() if OWNER_RULES.exists() else "none recorded"}
 Write {turn_dir}/handoff.md before ending. No ungrounded success claim.
 """

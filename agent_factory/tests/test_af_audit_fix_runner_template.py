@@ -28,3 +28,22 @@ def test_generic_template_files_name_no_project_host_or_secret():
 def test_shell_scripts_parse():
     for path in TEMPLATE.rglob("*.sh"):
         assert subprocess.run(["bash", "-n", str(path)]).returncode == 0, path.name
+
+
+def test_repair_prompts_require_verbatim_replay_with_a_timing_margin():
+    """Incident 111: the writer replays the recheck's own role, viewport, steps and expected text; timing at 75% over 3+ loads."""
+    for name in ("prompts/worker-rules.md", "repair-queue.py"):
+        text = " ".join((TEMPLATE / name).read_text().split())
+        assert "VERIFY FIRST, VERBATIM" in text, name
+        for clause in ("viewport", "verbatim", "WHOLE expected text" if name == "repair-queue.py" else "WHOLE case.result.expected",
+                       "75% of the target or less", "at least 3 loads"):
+            assert clause in text, f"{name}: {clause}"
+
+
+def test_checker_prompt_carries_settled_page_source_location_and_speed_target_rules():
+    """Incident 113: the checker waits for a settled page, searches where a control lives, and judges speed per page."""
+    rules = (TEMPLATE / "prompts/checker-rules.md").read_text()
+    for clause in ("Settled-page rule", "Source-backed locations", "Owner speed targets", "{speed_targets}"):
+        assert clause in rules, clause
+    supervisor = (TEMPLATE / "audit-supervisor.py").read_text()
+    assert "SPEED_TARGETS = {" in supervisor and "{checker_rules()}" in supervisor

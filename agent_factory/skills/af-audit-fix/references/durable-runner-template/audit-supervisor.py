@@ -2,6 +2,7 @@
 """Run bounded MVPVU audit turns from the canonical Praxis checkpoint."""
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,7 @@ PAUSE = ROOT / "paused"
 LEASE = ROOT / "coordinator.lock"
 CHECKPOINT = ROOT / "checkpoint.json"
 HANDOFF = ROOT / "fix-handoff"
+SPEED_TARGETS = {"/schedule": 2.0, "/messages": 2.5}   # operator-set per-page content-ready targets (route regex: s)
 TOOL_PATH = f"{CODEX.parent}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 READY_RETRIES = {
     "LOCAL-ATTENDANCE-EVENTS": "linked-attendance-fixture",
@@ -314,6 +316,14 @@ def enqueue_confirmed_failures(ids, turn_dir, checks):
                               "case": case, "turn": str(turn_dir)})
 
 
+def checker_rules():
+    """Settled-page, source-backed-location and per-page speed-target rules shared with the generic pipeline."""
+    spec = importlib.util.spec_from_file_location("pipeline_core", ROOT / "pipeline_core.py")
+    core = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(core)
+    return core.checker_rules(SPEED_TARGETS)
+
+
 def audit_prompt(ids, batch, details, directory, scenarios):
     return f"""Run one bounded functional MVPVU audit batch using {SKILL}. Read the audit skill.
 Pinned {BUILD}, run {RUN}, origin {ORIGIN}, synthetic organization {ORG_ID}.
@@ -326,6 +336,7 @@ When the payment simulation health check {ORIGIN}/__audit-provider/stripe/ready 
 Record every completed case's real evidence and observed console/network outcomes. For a partial check collect private sweep evidence via record-sweep (no full verdict) and precisely what remains; for required missing external providers record a blocker promptly and continue the other cases. If retrying on a fixture revision, record that prerequisite_revision for any remaining blocker and give its exact blocking_prerequisites. Never use a blocked case or infrastructure failure as evidence of product failure. Nothing passed without evidence.
 Use Playwright installation {BROWSER}/node_modules and write a temporary .mjs script under {directory}; browser can only access the pinned product. For sweep evidence use runPageSweep from {SKILL.parent}/scripts/page-sweep.mjs. It captures actual start and browser timings and keeps routes free of query parameters. Use assigned case IDs in each action and use the start time from AF_AUDIT_BATCH_STARTED_MS. Do not print credentials, raw headers or private authentication files. Keep sanitized evidence in {BROWSER}/supervised-evidence or {directory}.
 Submit canonical verdicts only for assigned IDs and only after the pinned work is verified. Run {ROOT}/record-results.sh with a JSON payload file and optional second argument record-sweep; it validates build and case scope and queues a canonical submission for the supervisor. Keep original verdicts historical. Do not change Git, migrations, other worktrees, or the app build. A separate repair stage takes each newly reproduced failure.
+{checker_rules()}
 Finish within one turn. Report assigned IDs, checked evidence, blocked prerequisites, and cleanup.
 """
 

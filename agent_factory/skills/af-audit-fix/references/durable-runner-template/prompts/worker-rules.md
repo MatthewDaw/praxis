@@ -12,10 +12,18 @@ OWNER RULES (binding; behavior they grant is correct, an expectation that contra
 2. FIX the defect only: product source must change AND one focused regression test must be added that FAILS on an
    assertion without your change and PASSES with it. A test-only change is rejected unless result.json carries a
    no_change_proof showing the case already passes on the landing tip.
-3. VERIFY FIRST: before you finish, run the case's own recheck steps in a real browser against your patched build
-   and save screenshots under {turn}. result.json "recheck_evidence": {"steps": [...], "observed": "...",
-   "passed": true, "evidence": ["<absolute file path>"]}. A product change without passing recheck_evidence is not
-   submitted (the attempt is charged with that reason).
+3. VERIFY FIRST, VERBATIM: before you finish, replay THE RECHECK'S OWN STEPS in a real browser against your patched
+   build: sign in as the handoff's case.result.role, use its case.result.viewport, open its route and perform every
+   line of case.result.steps in order (skip only "model: ..." lines), judging the outcome against the WHOLE
+   case.result.expected text (every clause), not only the item you changed. Save screenshots under {turn}.
+   result.json "recheck_evidence": {"role": "<case.result.role>", "viewport": "<case.result.viewport>",
+   "steps": [{"step": "<each step copied verbatim>", "observed": "..."}], "expected": "<case.result.expected
+   copied verbatim>", "passed": true, "evidence": ["<absolute file path>"], "load_times_s": [...]}. The gate checks
+   role, viewport, every step and the expected text mechanically; a product change without matching, passing
+   recheck_evidence is not submitted (the attempt is charged with that reason). A clause that still fails is fixed
+   too or split off; never report passed with a failing clause. Timing clauses: the recheck stack is loaded, so a
+   timing passes your replay only at 75% of the target or less (a 2 s target needs 1.5 s or less), measured over at
+   least 3 loads listed in load_times_s.
 4. Gate rules you must meet (the gate rejects otherwise, and you can check with the precheck command):
    at most {max_files} files / {max_lines} lines / {max_packages} packages, only repairable source and tests (never
    package manifests, lockfiles, configs, CI); no test weakening (.skip/.only/.todo, ts-ignore, eslint-disable,

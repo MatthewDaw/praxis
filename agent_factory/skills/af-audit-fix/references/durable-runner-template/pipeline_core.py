@@ -15,7 +15,7 @@ State lives under <root>/shared as small JSON files, so a crash or restart resum
   decisions.jsonl          one line per gate/routing decision (landed, rejected, closed-cannot-reproduce, ...)
   needs-design.jsonl       owner questions (convergence stops and design questions)
   owner-list.jsonl         the owner-facing list of cases that need a person
-  tracked-cases.json       {"cases": [...]} every case the run promised to settle
+  tracked-cases.json       {"cases": [...]} every case the run promised to settle (a regression lease joins it)
   handson-heartbeat/<case> touched by whoever repairs a hands-on case
   stack-hold.json          {"until"}: automatic writers wait (a hands-on repair owns the verification stack)
   sweep-hold.json          {"until", "why"}: the next sweep waits (e.g. a shared root-cause fix is landing)
@@ -43,6 +43,8 @@ DEFAULTS = {
     "stall_skip_s": 360,               # a sweep check with no progress this long is skipped for this sweep
     "window": {"min": 6, "max": 20},
     "neighbors_per_unit": 1,
+    "speed_targets": {},               # {route regex: seconds}: the owner's per-page content-ready targets ({} = none)
+    "verify_timing": {"margin": 0.75, "loads": 3},   # a verify-first timing passes at <= margin * target over >= loads
     "gate": {"max_files": 8, "max_lines": 150, "max_packages": 2,
              "source_re": r"^(apps|packages)/[^/]+/(src|tests)/",
              "forbidden_re": r"(^|/)(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|tsconfig[^/]*\.json|vite\.config\.[cm]?[jt]s|vitest\.config\.[cm]?[jt]s|playwright\.config\.[cm]?[jt]s|\.github/|Dockerfile)",
@@ -100,6 +102,33 @@ def failure_sig(note) -> str | None:
     text = re.sub(r"^final pass failure \(repair attempt \d+ of \d+\):\s*", "", text, flags=re.I)
     text = re.sub(r"[0-9a-f]{7,40}|\d+", "#", text.lower())
     return re.sub(r"\s+", " ", text)[:140].strip() or None
+
+
+def _norm(text) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+TIMING_CLAUSE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s|secs?|seconds?)\b", re.I)
+
+
+def recheck_steps(hand: dict) -> dict:
+    """What verify-first must replay verbatim: the role, viewport, route, expected text and steps of the handoff's
+    latest failing result, with model-selection ("model: ...") lines dropped."""
+    res = ((hand or {}).get("case") or {}).get("result") or {}
+    steps = res.get("steps") or []
+    if isinstance(steps, str):
+        steps = [x for x in re.split(r"\s*\d+\.\s+", steps) if x.strip()]
+    steps = [str(x).strip() for x in steps if str(x).strip() and not str(x).strip().lower().startswith("model:")]
+    return {"role": res.get("role"), "viewport": res.get("viewport"), "route": res.get("route"),
+            "expected": res.get("expected"), "steps": steps}
+
+
+def checker_rules(speed_targets: dict | None = None) -> str:
+    """The checker (audit/recheck turn) rules from prompts/checker-rules.md, with the operator's per-page speed targets."""
+    text = (Path(__file__).resolve().parent / "prompts" / "checker-rules.md").read_text()
+    targets = "; ".join(f"pages matching `{k}` pass at {float(v):g} s or less" for k, v in (speed_targets or {}).items())
+    return text.replace("{speed_targets}", targets + "." if targets else
+                        "none configured: judge every page against the scenario's own budget.")
 
 
 def merge(base: dict, extra: dict) -> dict:
@@ -204,10 +233,16 @@ class Pipeline:
         return lease["state"]
 
     # ---- writer results: verify first, cannot reproduce, no-change claims -----------------------
-    @staticmethod
-    def verify_first(result: dict, turn_dir) -> str | None:
-        """The writer ran the case's own recheck steps in a real browser on its patched build and they passed.
-        None when satisfied, else the reason the attempt is not submitted."""
+    def speed_target(self, route) -> float | None:
+        """The owner's per-page target in seconds for a route (the longest matching speed_targets key), or None."""
+        hits = [(len(k), float(v)) for k, v in (self.cfg.get("speed_targets") or {}).items() if re.search(k, str(route or ""))]
+        return max(hits)[1] if hits else None
+
+    def verify_first(self, result: dict, turn_dir, hand: dict | None = None) -> str | None:
+        """The writer replayed the RECHECK'S OWN steps verbatim in a real browser on its patched build and they passed:
+        the handoff's role and viewport, every step (model lines dropped), judged against its whole expected text, with
+        an existing evidence file; a timing clause passes only at verify_timing.margin of the target over
+        verify_timing.loads loads (the recheck stack is loaded). None when satisfied, else the reason."""
         ev = (result or {}).get("recheck_evidence")
         if not isinstance(ev, dict):
             return "no recheck_evidence (run the case's own recheck steps on the patched build in a browser first)"
@@ -218,6 +253,27 @@ class Pipeline:
         files = [Path(str(f)) for f in ev.get("evidence") or []]
         if not any((f if f.is_absolute() else Path(turn_dir) / f).exists() for f in files):
             return "recheck_evidence names no existing evidence file"
+        want = recheck_steps(hand)
+        for key in ("role", "viewport"):
+            if want[key] and _norm(ev.get(key)) != _norm(want[key]):
+                return f"recheck_evidence {key} {ev.get(key)!r} is not the recheck's {key} {want[key]!r}"
+        done = [_norm(x.get("step") if isinstance(x, dict) else x) for x in ev.get("steps") or []]
+        missing = [x for x in want["steps"] if not any(_norm(x) in d for d in done)]
+        if missing:
+            return "recheck_evidence does not replay the recheck's steps verbatim; missing: " + "; ".join(missing)[:240]
+        if want["expected"] and _norm(want["expected"])[:80] not in _norm(ev.get("expected")):
+            return "recheck_evidence does not judge against the recheck's expected text (copy it verbatim)"
+        clause = TIMING_CLAUSE.search(str(want["expected"] or ""))
+        if clause:
+            target = self.speed_target(want["route"])
+            if target is None:
+                target = float(clause.group(1)) / (1000 if clause.group(2).lower() == "ms" else 1)
+            vt = self.cfg["verify_timing"]
+            limit = round(target * float(vt["margin"]), 3)
+            loads = [float(x) for x in ev.get("load_times_s") or []]
+            if len(loads) < int(vt["loads"]) or max(loads) > limit:
+                return (f"timing clause: load_times_s {loads} must hold at least {vt['loads']} loads each at or under "
+                        f"{limit:g} s ({float(vt['margin']):.0%} of the {target:g} s target; the recheck stack is loaded)")
         return None
 
     def on_writer_result(self, case: str, result: dict, turn_dir) -> str:
@@ -240,7 +296,7 @@ class Pipeline:
             self.route_no_change(case, result.get("summary") or "no product change")
             return "routed-to-recheck"
         if lease.get("converge") or lease.get("final_pass") or self.cfg.get("verify_first_always", True):
-            why = self.verify_first(result, turn_dir)
+            why = self.verify_first(result, turn_dir, self.handoff(case))
             if why:
                 self.charge(case, "verify-first: " + why)
                 return "not-submitted"
@@ -410,8 +466,9 @@ class Pipeline:
         wj(self.final_file, fr)
         return fr
 
-    def record_verdict(self, case: str, verdict: str, tip: str) -> None:
-        """One sweep verdict. A pass is carried to every later build; a failure on a later build supersedes an older pass."""
+    def record_verdict(self, case: str, verdict: str, tip: str, result: dict | None = None) -> None:
+        """One sweep verdict. A pass is carried to every later build; a failure on a later build supersedes an older pass.
+        result: the failing check's result (role, viewport, route, steps, expected), the next writer's handoff."""
         fr = self.final()
         fr.setdefault("cases", {})[case] = {"verdict": verdict, "build": tip, "round": fr.get("round"), "ts": now()}
         fr.setdefault("progress", {})[case] = now()
@@ -433,7 +490,7 @@ class Pipeline:
             fr.get("passed", {}).pop(case, None)   # a later failure supersedes a carried pass
             self._unstall(fr, case)
             wj(self.final_file, fr)
-            self.final_failed(case, f"final-pass sweep {fr.get('round')} on {tip[:12]} failed")
+            self.final_failed(case, f"final-pass sweep {fr.get('round')} on {tip[:12]} failed", result)
             return
         self.note_stall(fr, case, f"{verdict} verdict")
         wj(self.final_file, fr)
@@ -481,19 +538,40 @@ class Pipeline:
             out.append(case)
         return out
 
-    def final_failed(self, case: str, note: str) -> str:
+    def final_failed(self, case: str, note: str, result: dict | None = None) -> str:
         """A final-pass failure. During a sweep it is HELD (no lease change) until the sweep ends; otherwise it goes
         straight back to repair. Attempts are never reset; converge/hands-on cases never become failing."""
         fr = self.final()
         if fr.get("phase") == "sweep":
             held = rj(self.held_file, {})
-            held[case] = {"note": note, "ts": now(), "tip": fr.get("tip")}
+            held[case] = {"note": note, "ts": now(), "tip": fr.get("tip"), **({"result": result} if result else {})}
             wj(self.held_file, held)
             return "held"
-        return self._requeue_final(case, note)
+        return self._requeue_final(case, note, result)
 
-    def _requeue_final(self, case: str, note: str) -> str:
+    def in_pipeline(self, case: str) -> str | None:
+        """Why a failing case is already being repaired, or None (queue it). A case with NO lease is never in the
+        pipeline, whatever recheck-state says: a missing lease is fresh, not state `new` (incident 112)."""
+        if not (self.leases / f"{case}.json").exists():
+            return None
+        state = self.lease(case).get("state")
+        return f"lease {state}" if state in ACTIVE else None
+
+    def _requeue_final(self, case: str, note: str, result: dict | None = None) -> str:
+        busy = self.in_pipeline(case)
+        if busy:
+            self.decide(case, "already-in-pipeline", reasons=[str(note)[:300], busy])
+            return "already-in-pipeline"
+        fresh = not (self.leases / f"{case}.json").exists()
         lease = self.lease(case)
+        if fresh:
+            # a failing check with no lease (a sweep neighbor): a suspected regression of its unit's landed repairs.
+            # Converge rules (no cap, verify first, the same failure twice -> owner question); the run cannot close over it.
+            lease.update(regression=True, converge=True, attempts=0, regression_ts=now())
+            tracked = rj(self.tracked, {})
+            tracked["cases"] = sorted(set(tracked.get("cases") or []) | {case})
+            wj(self.tracked, tracked)
+            self.decide(case, "regression-lease", reasons=[str(note)[:300]])
         lease["final_pass"] = True
         reproduces = lease.pop("no_change_routed", None) or lease.get("triage")
         lease.pop("triage", None)
@@ -506,7 +584,11 @@ class Pipeline:
             self.set_recheck(case, state="requeued", note=note)
         self.save_lease(case, lease)
         hand = self.handoff(case)
-        hand["note"] = note + (" THE FAILURE REPRODUCES ON THE TIP: a product change is required." if reproduces else "")
+        if result:
+            hand.setdefault("original_failure", hand.get("case"))
+            hand["case"] = {"case_id": case, "result": result}
+        hand["note"] = note + (" THE FAILURE REPRODUCES ON THE TIP: a product change is required." if reproduces else "") + (
+            " SUSPECTED REGRESSION: this check passed before; find which landed repair in its unit broke it." if fresh else "")
         wj(self.handoffs / f"{case}.json", hand)
         return lease["state"]
 
@@ -521,7 +603,7 @@ class Pipeline:
                                             "released": len(held), "ended": now()})
         wj(self.final_file, fr)
         for case, entry in sorted(held.items()):
-            self._requeue_final(case, entry["note"])
+            self._requeue_final(case, entry["note"], entry.get("result"))
         return fr
 
     def fix_wait(self) -> str | None:
@@ -548,6 +630,39 @@ class Pipeline:
         if fr.get("phase") == "fix" and self.fix_wait() is None:
             fr = self.start_sweep(tip, touched_units or {}, original_verdicts or {})
         return fr
+
+    def rejudge_speed_pass(self, case: str, loads_s: list[float], tip: str | None = None, route: str | None = None) -> str | None:
+        """A speed failure judged against a generic budget, re-judged from its existing measurements against the owner's
+        per-page target (speed_targets): when EVERY load is within it, close the case as passed on that build (carried
+        like any final-pass pass; held failure dropped, lease landed). Returns the reason, or None when not re-judged
+        (no target for the route, no loads, or a load over the target)."""
+        route = route or ((self.handoff(case).get("case") or {}).get("result") or {}).get("route")
+        target = self.speed_target(route)
+        loads = [float(x) for x in loads_s or []]
+        if target is None or not loads or max(loads) > target:
+            return None
+        reason = f"every load ({', '.join(f'{x:g}' for x in loads)} s) within the owner's {target:g} s target for {route}"
+        fr = self.final()
+        tip = tip or fr.get("tip")
+        fr.setdefault("passed", {})[case] = {"build": tip, "round": fr.get("round"), "rejudged": reason}
+        fr.setdefault("cases", {})[case] = {"verdict": "passed", "build": tip, "round": fr.get("round"), "ts": now(),
+                                            "rejudged": reason}
+        self._unstall(fr, case)
+        wj(self.final_file, fr)
+        held = rj(self.held_file, {})
+        if held.pop(case, None) is not None:
+            wj(self.held_file, held)
+        self.set_recheck(case, state="repaired", recheck_tip=tip, recheck_verdict="passed (re-judged): " + reason,
+                         rejudged={"loads_s": loads, "target_s": target, "ts": now()})
+        if (self.leases / f"{case}.json").exists():
+            lease = self.lease(case)
+            lease.update(state="landed", last_note=f"closed as passed: {reason}"[:200])
+            self.save_lease(case, lease)
+        self.decide(case, "rejudged-speed-pass", reasons=[reason])
+        return reason
+
+    def checker_rules(self) -> str:
+        return checker_rules(self.cfg.get("speed_targets"))
 
     # ---- completion ---------------------------------------------------------------------------------
     def completion_blockers(self) -> list[str]:
@@ -649,9 +764,19 @@ def main(argv=None) -> int:
     sub.add_parser("complete-check")
     rel = sub.add_parser("release-hands-on")
     rel.add_argument("--dry-run", action="store_true")
+    rej = sub.add_parser("rejudge-speed", help="close a speed failure whose every measured load is within the page's target")
+    rej.add_argument("case")
+    rej.add_argument("--loads", type=float, nargs="+", required=True, help="measured content-ready loads, seconds")
+    rej.add_argument("--tip")
+    sub.add_parser("checker-rules")
     args = parser.parse_args(argv)
     p = Pipeline(args.root)
-    if args.cmd == "status":
+    if args.cmd == "rejudge-speed":
+        why = p.rejudge_speed_pass(args.case, args.loads, args.tip)
+        print(f"closed as passed: {why}" if why else "not re-judged (no target for the route, or a load over it)")
+    elif args.cmd == "checker-rules":
+        print(p.checker_rules())
+    elif args.cmd == "status":
         print("\n".join(p.status_lines()))
     elif args.cmd == "blockers":
         print(json.dumps(p.completion_blockers(), indent=1))
