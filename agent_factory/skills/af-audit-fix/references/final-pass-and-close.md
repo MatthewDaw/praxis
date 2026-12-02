@@ -31,6 +31,8 @@ start_sweep with nothing open -> phase=done -> complete_check() -> unclean? reop
                                                                -> clean? run-complete.json + FINAL-SUMMARY.md
 ```
 
+A deliberate pause (`shared/deliberate-pause.json`, row 123) stops fixing on the owner's word: the running sweep finishes,
+its failures stay held, nothing starts and nothing completes until the file is moved away.
 A sweep hold (`shared/sweep-hold.json {"until", "why"}`) lets a shared root-cause fix land before the next sweep;
 it expires by itself.
 

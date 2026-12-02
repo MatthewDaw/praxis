@@ -218,6 +218,14 @@ class Pipeline:
         self.tracked = self.sh / "tracked-cases.json"
         self.complete_file = self.sh / "run-complete.json"
         self.blockers_file = self.sh / "completion-blockers.json"
+        self.pause_file = self.sh / "deliberate-pause.json"   # row 123: an owner's deliberate pause (see paused())
+
+    def paused(self) -> dict | None:
+        """The owner's deliberate pause (shared/deliberate-pause.json {"since", "why", "by", "resume"}), or None. While it exists and no
+        sweep runs: no held failure is released, no writer starts, the fix phase starts no sweep, the guard reopens nothing,
+        the run never completes, and the watchdog and overseer read it as deliberate, not a stall. A running sweep finishes
+        (every check gets its verdict); its failures stay held. Resume = move the file away (row 123)."""
+        return rj(self.pause_file, None) if self.pause_file.exists() else None
 
     # ---- small state accessors -------------------------------------------------------------------
     def lease(self, case: str) -> dict:
@@ -679,7 +687,7 @@ class Pipeline:
         """How many NEW writers may start this wake. None during a final-pass sweep or behind a stack hold.
         Each start reserves per_writer_mb above the floor, so the next wake sees its effect before adding more."""
         w = self.cfg["writers"]
-        if sweep_running or self.stack_held() or (self.sh / "repair-paused").exists() or (self.sh / "disk-paused").exists():
+        if sweep_running or self.stack_held() or self.paused() or (self.sh / "repair-paused").exists() or (self.sh / "disk-paused").exists():
             return 0
         room = max(0, (mem_available_mb - w["floor_mb"]) // w["per_writer_mb"])
         return int(max(0, min(w["max"] - running, w["starts_per_wake"], room)))
@@ -882,8 +890,9 @@ class Pipeline:
     def end_sweep(self) -> dict:
         """Every sweep check has a verdict or a skip: release ALL held failures at once (writers fix them in parallel)."""
         fr = self.final()
-        held = rj(self.held_file, {})
-        wj(self.held_file, {})
+        held = {} if self.paused() else rj(self.held_file, {})   # a deliberate pause keeps every failure held
+        if held:
+            wj(self.held_file, {})
         fr.update(phase="fix", fix_started_ts=now())
         ids = list(fr.get("run_cases") or []) + list(fr.get("run_neighbors") or [])
         fr.setdefault("rounds", []).append({"round": fr.get("round"), "tip": fr.get("tip"), "frozen_ts": fr.get("frozen_ts"), "checks": len(ids),
@@ -895,6 +904,9 @@ class Pipeline:
 
     def fix_wait(self) -> str | None:
         """Why the fix phase cannot hand over to the next sweep yet (None = it can)."""
+        pause = self.paused()
+        if pause:
+            return f"deliberate pause: {pause.get('why') or 'owner pause'}"
         hold = rj(self.sweep_hold, {})
         if float(hold.get("until") or 0) > now():
             return f"sweep hold: {hold.get('why') or 'waiting'}"
@@ -914,6 +926,12 @@ class Pipeline:
             return fr
         if fr.get("phase") == "sweep" and not self.sweep_left(fr):
             fr = self.end_sweep()
+        held = rj(self.held_file, {})
+        if fr.get("phase") == "fix" and held and not self.paused():
+            # failures kept held by a deliberate pause (row 123) are released once it is lifted
+            wj(self.held_file, {})
+            for case, entry in sorted(held.items()):
+                self._requeue_final(case, entry["note"], entry.get("result"))
         if fr.get("phase") == "fix" and self.fix_wait() is None:
             fr = self.start_sweep(tip, touched_units or {}, original_verdicts or {})
         return fr
@@ -1026,7 +1044,7 @@ class Pipeline:
         starts by itself. A case already reopened guard.reopen_max times goes hands-on; past guard.give_up_after the guard
         only reports it (ALERT). Returns {case: why}."""
         fr = self.final()
-        if fr.get("mode") != "rounds" or fr.get("phase") != "done":
+        if fr.get("mode") != "rounds" or fr.get("phase") != "done" or self.paused():
             return {}
         bad = self.unclean_cases()
         g, acted, stuck = self.cfg["guard"], [], []
@@ -1072,6 +1090,8 @@ class Pipeline:
         recheck, every tracked case is passed, closed WITH evidence or an owner question, and no case at all is unclean."""
         fr, st, leases, held = self.final(), self.recheck(), self.all_leases(), rj(self.held_file, {})
         out = []
+        if self.paused():
+            out.append(f"deliberate pause: {self.paused().get('why') or 'owner pause'}")
         if fr.get("phase") != "done":
             out.append(f"final pass phase is {fr.get('phase')}")
         live = sorted(c for c, l in leases.items() if l.get("state") in ACTIVE)
@@ -1141,6 +1161,9 @@ class Pipeline:
     def status_lines(self) -> list[str]:
         fr, c = self.final(), self.counts()
         lines = ["cases: " + ", ".join(f"{k} {v}" for k, v in sorted(c.items()))]
+        if self.paused():
+            lines.append(f"DELIBERATE PAUSE since {time.strftime('%m-%d %H:%M', time.localtime(float(self.paused().get('since') or 0)))}: "
+                         f"{self.paused().get('why')}; resume: {self.paused().get('resume') or 'move shared/deliberate-pause.json away'}")
         if fr.get("mode") == "rounds":
             left = len(self.sweep_left(fr))
             total = len(fr.get("run_cases") or []) + len(fr.get("run_neighbors") or [])

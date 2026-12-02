@@ -667,13 +667,43 @@ def sc_writer_crash_before_turn_refunded(e):
     check(p.lease("WC-2")["attempts"] == 4 and e.core.failure_sig(p.lease("WC-2")["last_note"]), "in-turn crash changed")
 
 
+def sc_deliberate_pause(e):
+    """Row 123: an owner pauses fixing after a sweep. The sweep finishes and its failures stay held; no writer, no next
+    sweep, no guard reopen, no completion; the no-progress wire reads the pause as deliberate; lifting it resumes."""
+    p = e.pipeline()
+    p.start_final_pass(["A", "B"])
+    e.lease(p, "A", state="landed")
+    e.lease(p, "B", state="landed")
+    p.set_recheck("A", state="landed")
+    p.set_recheck("B", state="landed")
+    p.rounds_advance("t1")
+    e.core.wj(p.pause_file, {"since": time.time(), "why": "technical debt", "resume": "mv shared/deliberate-pause.json away"})
+    p.record_verdict("A", "passed", "t1")
+    p.record_verdict("B", "failed", "t1")
+    fr = p.rounds_advance("t1")
+    check(fr["phase"] == "fix" and "B" in e.core.rj(p.held_file, {}) and p.lease("B")["state"] == "landed", "a paused sweep end released its failures")
+    check(p.writers_allowed(99999, 0) == 0 and "deliberate pause" in str(p.fix_wait()), "writers or a next sweep start under a pause")
+    fr = p.rounds_advance("t2")
+    check(fr["phase"] == "fix", "the next sweep started under a pause")
+    check(not p.complete_check() and any("deliberate pause" in b for b in p.completion_blockers()), "completion not blocked by the pause")
+    check(any("DELIBERATE PAUSE" in x for x in p.status_lines()), "status does not show the pause")
+    work = {"queued": 0, "at_gate": 0, "awaiting_recheck": 0, "final_open": True, "hands_on_waiting": [], "held": 1,
+            "final_phase": "fix", "deliberate_pause": True}
+    state = {"progress": {"fp": "x", "ts": time.time() - 7200}}
+    check(not e.wires.no_progress(state, "x", work, [])["fire"], "the no-progress wire fired on a deliberate pause")
+    p.pause_file.unlink()
+    p.rounds_advance("t2")
+    check(p.lease("B")["state"] == "new" and not e.core.rj(p.held_file, {}), f"lifting the pause did not release the held failure: {p.lease('B')}")
+
+
 SCENARIOS = [sc_convergence_stop, sc_attempt_caps, sc_cannot_reproduce_closes, sc_no_change_in_loop_goes_to_recheck,
              sc_verify_first, sc_verify_first_verbatim, sc_missing_lease_is_queued, sc_rejudge_speed_pass,
              sc_checker_rules, sc_gate_mechanical, sc_rounds_cycle, sc_later_failure_supersedes_pass,
              sc_converge_stall_never_unverifiable, sc_hands_on_stale_release, sc_writers_by_memory, sc_triage,
              sc_completion_guard, sc_crash_loop, sc_no_progress, sc_overseer_limits, sc_disk_wire, sc_tsc_slot,
              sc_hands_on_auto_dispatch, sc_hands_on_auto_stale_retry_then_park, sc_hands_on_fix_phase_cap,
-             sc_prompts_render, sc_writer_crash_before_turn_refunded, sc_verification_guard_reopens]
+             sc_prompts_render, sc_writer_crash_before_turn_refunded, sc_verification_guard_reopens,
+             sc_deliberate_pause]
 # The reusable gate, recheck runner, lane stack, fixture kit and supervision scripts, each against a fake project.
 _kit = load(HERE, "replay_kit_scenarios")
 SCENARIOS += _kit.SCENARIOS

@@ -11,6 +11,7 @@ Another operator may be working at the same time. Before editing any file under 
 1. Read `python3 $A/bin/pipeline_core.py --root $A status` and `blockers`, the tail of shared/watchdog.log and the gate/recheck logs, unit states, `free -m`, disk (Linux and the Windows host drive), the last hour of shared/decisions.jsonl, the usage-limit backoff file, and the previous reports at the end of shared/overseer.log (what was already tried).
 2. Decide: PROGRESSING / DEGRADED / STALLED / LIMITED (legitimate usage-limit backoff) / COMPLETE.
 3. If degraded or stalled: find the cause from a direct observation (a log line, a state file, a failing command), fix it with the smallest change, verify (a new decision line, a writer starting, a recheck moving), restart affected units safely.
+3b. DELIBERATE PAUSE: when shared/deliberate-pause.json exists the owner paused fixing on purpose. Held failures, an idle fix phase, a stopped repair timer and no run-complete.json are NOT a stall: report the pause, its age and its resume command; never resume it, release held failures or start writers. A sweep still running is watched until it ends.
 4. Report (format below). If run-complete.json exists and nothing is queued, live, at the gate or awaiting a recheck, say COMPLETE and disable your timer (`systemctl --user disable --now {{PREFIX}}-overseer.timer`; undo in the report). Never disable yourself while completion blockers remain.
 
 # Known stall patterns (check these first)

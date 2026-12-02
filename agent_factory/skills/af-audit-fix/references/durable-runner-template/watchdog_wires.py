@@ -137,6 +137,7 @@ def progress_fingerprint(p: core.Pipeline) -> tuple[str, dict]:
         "final_phase": fr.get("phase"),
         "held": len(held),
         "hands_on_waiting": hands_on,
+        "deliberate_pause": p.paused() is not None,
         "next_due_in_s": next_due(leases),
     }
     return hashlib.sha256(sig.encode()).hexdigest()[:16], work
@@ -167,6 +168,8 @@ def no_progress(state: dict, fp: str, work: dict, inflight: list[str], limit_unt
         ps["ts"], ps["why"] = max(ps.get("ts", t), t + work["next_due_in_s"]), "timed wait"
     if work["hands_on_waiting"] and not (work["queued"] or work["at_gate"] or work["awaiting_recheck"]) and work.get("final_phase") != "sweep":
         ps["ts"], ps["why"] = t, "only hands-on cases remain (waiting for the person repairing them or the automatic hands-on turn; capped)"
+    if work.get("deliberate_pause") and work.get("final_phase") != "sweep":
+        ps["ts"], ps["why"] = t, "deliberate pause (shared/deliberate-pause.json): not a stall"
     if work["held"] and sweep_live_windows:
         ps["ts"], ps["why"] = t, "failures held until the sweep ends; sweep windows running"
     idle = t - ps.get("ts", t)
@@ -294,6 +297,8 @@ def one_pass(root: Path) -> list[str]:
         actions.append(f"guard-heartbeat: guard heartbeat {int(min(guard_age, 10 ** 6))} s old, restarted its timer")
     # timer-down
     for timer in p.cfg.get("timers", ["repair", "guard", "overseer"]):
+        if timer == "repair" and p.paused():
+            continue   # the repair timer is stopped on purpose during a deliberate pause (row 123)
         unit = f"{prefix}-{timer}.timer"
         if sctl("is-active", unit).stdout.strip() != "active":
             sctl("start", unit)
