@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Replay test for the pipeline's decision code. ANY change to a pipeline script must pass this BEFORE it is installed.
+
+    python3 replay-test.py                    # test the scripts next to this file
+    python3 replay-test.py --bindir STAGING   # test a staging copy (the install discipline: stage, test, back up, mv)
+
+Every scenario builds its own temp root, so live state is never touched. Prints `replay-test: PASS n/n` and exits 0,
+or `replay-test: FAIL <scenario>: <first error>` and exits 1. When you change a path these scenarios do not cover,
+add a scenario that fails on the old code first. In a live run, also replay RECORDED state: copy shared/ into a temp
+root and drive the recording paths (record a verdict, end a sweep, release held failures) against it.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def load(bindir: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, bindir / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def check(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+
+class Env:
+    def __init__(self, core, wires, bindir):
+        self.core, self.wires, self.bindir = core, wires, bindir
+        self.tmp = Path(tempfile.mkdtemp(prefix="replay-"))
+
+    def pipeline(self, **cfg):
+        return self.core.Pipeline(self.tmp, cfg)
+
+    def lease(self, p, case, **fields):
+        p.save_lease(case, {"state": "new", "attempts": 0, **fields})
+        self.core.wj(p.handoffs / f"{case}.json", {"case": {"result": {"route": "/teams", "role": "admin", "expected": "Team saves"}}})
+
+    def close(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def sc_convergence_stop(e):
+    p = e.pipeline()
+    e.lease(p, "A", converge=True)
+    check(p.converge_gate("A") is None, "no attempt yet: go ahead")
+    p.charge("A", "reviewer: the test asserts a helper, not the screen (attempt 1 of 2)")
+    check(p.converge_gate("A") is None, "first failure only records its signature")
+    p.charge("A", "reviewer: the test asserts a helper, not the screen (attempt 2 of 2)")
+    check(p.lease("A")["state"] == "retry", "converge lease has no cap")
+    q = p.converge_gate("A")
+    check(q and "failed twice" in q, "same failure twice must stop with an owner question")
+    check(p.lease("A")["state"] == "needs-design", "stopped case is needs-design")
+    check(any(r["case"] == "A" for r in e.core.rows(p.owner_list)), "question on the owner list")
+    e.lease(p, "B", converge=True)
+    p.charge("B", "usage limit reached, attempt refunded")
+    check(p.converge_gate("B") is None, "a refund is not a failure signature")
+
+
+def sc_attempt_caps(e):
+    p = e.pipeline()
+    e.lease(p, "N")
+    p.charge("N", "typecheck failed")
+    check(p.lease("N")["state"] == "retry", "first failure retries")
+    p.charge("N", "typecheck failed again")
+    check(p.lease("N")["state"] == "failing", "ordinary case fails at max_attempts")
+    e.lease(p, "H", owner_hands_on=True)
+    for i in range(5):
+        p.charge("H", f"reason {i}")
+    check(p.lease("H")["state"] == "retry", "hands-on case is never capped")
+
+
+def sc_cannot_reproduce_closes(e):
+    p = e.pipeline()
+    e.lease(p, "C")
+    route = p.on_writer_result("C", {"changed_files": [], "summary": "tried the steps twice; it saves"}, e.tmp)
+    check(route == "cannot-reproduce-closed", f"CNR closes at once, got {route}")
+    check(p.lease("C").get("attempts") == 0, "no attempt charged")
+    check(p.recheck()["cases"]["C"]["state"] == e.core.CNR, "recheck-state says closed")
+    check(p.case_status("C", {}, p.recheck()["cases"]["C"], p.lease("C"), {}) == "closed", "counted as closed (passed)")
+
+
+def sc_no_change_in_loop_goes_to_recheck(e):
+    p = e.pipeline()
+    p.start_final_pass(["L", "M"])
+    for c in ("L", "M"):
+        e.lease(p, c, converge=True, final_pass=True)
+        p.on_writer_result(c, {"changed_files": ["apps/web/src/x.test.tsx"], "summary": "already fixed"}, e.tmp)
+        check(p.lease(c)["state"] == "landed" and p.lease(c).get("no_change_routed"), "loop no-change goes to a recheck, not a reject")
+    p.rounds_advance("tip1")
+    check(p.final()["phase"] == "sweep" and set(p.final()["run_cases"]) == {"L", "M"}, "next sweep checks both")
+    p.record_verdict("L", "passed", "tip1")
+    check(p.recheck()["cases"]["L"]["state"] == e.core.CNR, "pass without a change closes as passed")
+    p.record_verdict("M", "failed", "tip1")
+    check("M" in e.core.rj(p.held_file, {}), "sweep failure is held")
+    p.rounds_advance("tip1")
+    check(p.lease("M")["state"] == "new", "released after the sweep")
+    check("REPRODUCES" in p.handoff("M")["note"], "requeue says the failure reproduces")
+
+
+def sc_verify_first(e):
+    p = e.pipeline()
+    e.lease(p, "V", converge=True)
+    res = {"changed_files": ["apps/web/src/Team.tsx", "apps/web/src/Team.test.tsx"]}
+    check(p.on_writer_result("V", res, e.tmp) == "not-submitted", "no recheck_evidence: not submitted")
+    check(p.lease("V")["attempts"] == 1 and "verify-first" in p.lease("V")["last_note"], "charged with the reason")
+    shot = e.tmp / "after.png"
+    shot.write_bytes(b"png")
+    res["recheck_evidence"] = {"steps": ["open /teams", "save"], "observed": "saved", "passed": True, "evidence": [str(shot)]}
+    check(p.on_writer_result("V", res, e.tmp) == "candidate", "passing evidence: candidate")
+    check((p.candidates / "V.json").exists(), "candidate file written")
+
+
+def sc_gate_mechanical(e):
+    p = e.pipeline()
+    r = p.gate_mechanical(["apps/web/src/a.test.tsx"], [], {}, 10)
+    check(any("test-only" in x for x in r), "test-only change rejected")
+    check(not p.gate_mechanical(["apps/web/src/a.test.tsx"], [], {"no_change_proof": {"items": [1]}}, 10), "test-only with proof passes")
+    r = p.gate_mechanical(["apps/web/src/a.tsx"], [], {}, 10)
+    check(any("regression test" in x for x in r), "product change needs a test")
+    r = p.gate_mechanical(["apps/web/src/a.tsx", "apps/web/src/a.test.tsx"], ["it.skip('x', () => {})"], {}, 10)
+    check(any("weakening" in x for x in r), "skip is test weakening")
+    r = p.gate_mechanical(["apps/web/package.json", "apps/web/src/a.test.tsx"], [], {}, 10)
+    check(any("outside" in x for x in r), "package.json is out of scope")
+
+
+def sc_rounds_cycle(e):
+    p = e.pipeline()
+    for c in ("A", "B", "C"):
+        e.lease(p, c, state="landed")
+        p.set_recheck(c, state="landed")
+    p.start_final_pass(["A", "B", "C"])
+    fr = p.rounds_advance("tip1")
+    check(fr["phase"] == "sweep" and fr["round"] == 1 and sorted(fr["run_cases"]) == ["A", "B", "C"], "round 1 sweeps all")
+    p.record_verdict("A", "passed", "tip1")
+    p.record_verdict("B", "failed", "tip1")
+    check(p.lease("B")["state"] == "landed", "held failure leaves the lease alone during a sweep")
+    skipped = p.skip_stalled({"C": time.time() - 400})
+    check(skipped == ["C"], "stalled check skipped")
+    fr = p.rounds_advance("tip1")
+    check(fr["phase"] == "fix", "every check accounted -> fix phase")
+    check(p.lease("B")["state"] == "new" and p.lease("B")["final_pass"], "held failure released into repair")
+    check(p.fix_wait(), "fix phase waits while B is queued")
+    p.save_lease("B", {**p.lease("B"), "state": "landed", "attempts": 1})
+    p.set_recheck("B", state="landed")
+    fr = p.rounds_advance("tip2", touched_units={"U1": ["N1", "N2"], "U9": ["A"]}, original_verdicts={"N1": "passed", "N2": "passed", "A": "failed"})
+    check(fr["round"] == 2 and sorted(fr["run_cases"]) == ["B", "C"], f"round 2 covers only cases not yet passed: {fr.get('run_cases')}")
+    check(fr["run_neighbors"] == ["N1"], f"one neighbor per touched unit: {fr.get('run_neighbors')}")
+    check("A" in fr["passed"] and fr["passed"]["A"]["build"] == "tip1", "A's pass carried from tip1")
+    p.record_verdict("B", "passed", "tip2")
+    p.record_verdict("N1", "passed", "tip2")
+    p.skip_stalled({"C": time.time() - 400})
+    check("C" in p.final()["unverifiable"], "second stall settles an ordinary case unverifiable")
+    fr = p.rounds_advance("tip2")
+    fr = p.rounds_advance("tip2")
+    check(fr["phase"] == "done", f"nothing open -> done, got {fr['phase']}")
+
+
+def sc_later_failure_supersedes_pass(e):
+    p = e.pipeline()
+    e.lease(p, "S", state="landed")
+    p.start_final_pass(["S"])
+    p.rounds_advance("tip1")
+    p.record_verdict("S", "passed", "tip1")
+    p.final_failed("S", "neighbor regression")   # outside a sweep: goes straight back
+    fr = p.final()
+    fr["phase"] = "sweep"
+    fr["tip"] = "tip2"
+    e.core.wj(p.final_file, fr)
+    p.record_verdict("S", "failed", "tip2")
+    check("S" not in p.final()["passed"], "a later failure removes the carried pass")
+
+
+def sc_converge_stall_never_unverifiable(e):
+    p = e.pipeline()
+    e.lease(p, "K", state="landed", converge=True)
+    p.start_final_pass(["K"])
+    for rnd in (1, 2):
+        fr = p.final()
+        fr.update(phase="sweep", round=rnd, tip=f"t{rnd}", run_cases=["K"])
+        e.core.wj(p.final_file, fr)
+        p.skip_stalled({"K": time.time() - 999})
+    check("K" not in p.final().get("unverifiable", {}), "a converge case is rerun, never unverifiable")
+
+
+def sc_hands_on_stale_release(e):
+    p = e.pipeline()
+    e.lease(p, "H1", owner_hands_on=True)
+    e.lease(p, "H2", owner_hands_on=True)
+    e.core.wj(p.stack_hold, {"until": time.time() + 3600})
+    p.heartbeats.mkdir(parents=True, exist_ok=True)
+    (p.heartbeats / "H2").touch()
+    out = p.release_stale_hands_on()
+    check([r["case"] for r in out["released"]] == ["H1"], "stale heartbeat released, fresh kept")
+    check(p.lease("H1")["converge"] and not p.lease("H1")["owner_hands_on"], "released as a converge lease")
+    check(not out["stack_hold_released"], "hold kept while a heartbeat is fresh")
+    check(p.writers_allowed(20000, 0) == 0, "stack hold keeps writers off")
+    os.utime(p.heartbeats / "H2", (time.time() - 4000, time.time() - 4000))
+    out = p.release_stale_hands_on()
+    check(out["stack_hold_released"] and not p.stack_hold.exists(), "no fresh heartbeat -> hold released")
+
+
+def sc_writers_by_memory(e):
+    p = e.pipeline(writers={"max": 6, "floor_mb": 3500, "per_writer_mb": 1500, "starts_per_wake": 2})
+    check(p.writers_allowed(3000, 0) == 0, "below the floor nothing starts")
+    check(p.writers_allowed(5100, 0) == 1, "one writer's share above the floor")
+    check(p.writers_allowed(20000, 0) == 2, "at most two starts per wake")
+    check(p.writers_allowed(20000, 6) == 0, "never past max")
+    check(p.writers_allowed(20000, 0, sweep_running=True) == 0, "no writer during a sweep")
+    (p.sh / "disk-paused").parent.mkdir(parents=True, exist_ok=True)
+    (p.sh / "disk-paused").write_text("host drive low")
+    check(p.writers_allowed(20000, 0) == 0, "a disk pause stops writer starts")
+
+
+def sc_triage(e):
+    p = e.pipeline()
+    p.start_final_pass(["T1", "T2"])
+    e.lease(p, "T1")
+    e.lease(p, "T2")
+    check(sorted(p.triage(["T1", "T2"])) == ["T1", "T2"], "queued cases go to the sweep first")
+    p.rounds_advance("tip1")
+    p.record_verdict("T1", "passed", "tip1")
+    p.record_verdict("T2", "failed", "tip1")
+    p.rounds_advance("tip1")
+    check(p.recheck()["cases"]["T1"]["state"] == e.core.CNR, "already passing on the tip: closed")
+    check(p.lease("T2")["state"] == "new" and "REPRODUCES" in p.handoff("T2")["note"], "still failing: repaired with fresh evidence")
+
+
+def sc_completion_guard(e):
+    p = e.pipeline()
+    e.core.wj(p.tracked, {"cases": ["G1", "G2", "G3--s1"]})
+    p.start_final_pass(["G1", "G2"])
+    e.lease(p, "G1", state="landed")
+    e.lease(p, "G2", state="new")
+    check(not p.complete_check(), "blocked while work remains")
+    check((p.sh / "completion-blockers.json").exists() and not p.complete_file.exists(), "blockers written, no run-complete")
+    fr = p.final()
+    fr.update(phase="done", passed={"G1": {"build": "t"}})
+    e.core.wj(p.final_file, fr)
+    p.save_lease("G2", {"state": "needs-design"})
+    p.set_recheck("G3--s1", state="covered-by-parent")
+    check(any("G3--s1" in b for b in p.completion_blockers()), "split part open while its parent is not settled")
+    p.set_recheck("G3", state=e.core.CNR)
+    check(p.completion_blockers() == [], f"settled: {p.completion_blockers()}")
+    stopped = []
+    check(p.complete_check(lambda: stopped.append(1)), "complete")
+    check(p.complete_file.exists() and stopped and (p.sh / "FINAL-SUMMARY.md").exists(), "run-complete, summary and stop hook")
+
+
+def sc_crash_loop(e):
+    w = e.wires
+    tb = ["Traceback (most recent call last):", '  File "/x/autorecheck.py", line 558, in record',
+          "    regression(n, res)", "TypeError: regression() missing 1 required positional argument: 'st'"]
+    fps = w.parse_tracebacks(tb * 3)
+    check(len(fps) == 3 and len({f for f, _ in fps}) == 1, "same bug -> same fingerprint")
+    t = time.time()
+    runs = [(t - 300 + i, "x-recheck.service", "fail") for i in range(3)]
+    tbs = [(t - 300 + i, fp, tail) for i, (fp, tail) in enumerate(fps)]
+    check(w.crash_loop(runs, tbs, t)["fire"], "3 failed runs with one fingerprint fire")
+    check(not w.crash_loop(runs + [(t - 1, "x-recheck.service", "ok")], tbs, t)["fire"], "a success resets the run count")
+    other = w.parse_tracebacks(["Traceback (most recent call last):", '  File "/x/a.py", line 9, in f', "KeyError: 'remedies'"])
+    check(not w.crash_loop(runs, tbs[:2] + [(t, other[0][0], "")], t)["fire"], "different bugs do not add up")
+
+
+def sc_no_progress(e):
+    w = e.wires
+    work = {"queued": 3, "at_gate": 0, "awaiting_recheck": 0, "final_open": True, "final_phase": "fix", "held": 0,
+            "hands_on_waiting": [], "next_due_in_s": None}
+    st = {}
+    t = time.time()
+    check(not w.no_progress(st, "fp", work, [], t=t)["fire"], "first look starts the clock")
+    check(w.no_progress(st, "fp", work, [], t=t + 21 * 60)["fire"], "20 min idle with work -> fire")
+    st = {}
+    w.no_progress(st, "fp", work, [], t=t)
+    check(not w.no_progress(st, "fp", work, ["x-turn-1"], t=t + 21 * 60)["fire"], "a running turn holds the clock")
+    st = {}
+    ho = {**work, "queued": 0, "hands_on_waiting": ["H"]}
+    w.no_progress(st, "fp", ho, [], t=t)
+    check(not w.no_progress(st, "fp", ho, [], t=t + 60 * 60)["fire"], "only hands-on cases left is a legitimate wait")
+    st = {}
+    w.no_progress(st, "fp", work, [], limit_until=t + 3600, t=t)
+    check(not w.no_progress(st, "fp", work, [], limit_until=t + 3600, t=t + 25 * 60)["fire"], "usage-limit backoff is a wait")
+
+
+def sc_overseer_limits(e):
+    w = e.wires
+    t = time.time()
+    check(w.overseer_gate({}, "k", True, 0, 9000, t=t), "never while one runs")
+    check(w.overseer_gate({}, "k", False, t - 600, 9000, t=t), "one start per 30 min")
+    check(w.overseer_gate({}, "k", False, 0, 2000, t=t), "not below the memory floor")
+    check(w.overseer_gate({}, "k", False, 0, 9000, limit_until=t + 60, t=t), "not during a usage-limit backoff")
+    st = {}
+    for _ in range(3):
+        w.note_kick(st, "k", t)
+    check("already started 3 times" in (w.overseer_gate(st, "k", False, 0, 9000, t=t) or ""), "3 per episode, then ALERT")
+    check(w.overseer_gate({}, "k", False, 0, 9000, escalations_last_hour=4, t=t), "4 agent starts per hour")
+    check(w.overseer_gate({}, "k", False, 0, 9000, t=t) is None, "otherwise go")
+
+
+def sc_disk_wire(e):
+    w = e.wires
+    check(not w.disk_decision(300, 59.6)["pause"], "59.6 GB free on the host must not pause (a 60 GB line once paused repair 6 h)")
+    d = w.disk_decision(300, 10)
+    check(d["pause"] and "Windows host" in d["alert"], "host drive below its line pauses, loudly")
+    check(w.disk_decision(10, None)["pause"], "Linux filesystem below its line pauses")
+    check(w.disk_decision(300, 25)["warn"], "nearing the host line warns")
+
+
+def sc_tsc_slot(e):
+    node = shutil.which("node")
+    if not node:
+        print("  (tsc-slot: node not installed, skipped)")
+        return
+    fake = e.tmp / "bin" / "tsc"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("const t=Date.now();while(Date.now()-t<700){};console.log(Date.now()-t)\n")
+    env = {**os.environ, "AUDIT_TSC_SLOTS": str(e.tmp / "slots"), "AUDIT_TSC_SLOTS_N": "1"}
+    cmd = [node, "--require", str(e.bindir / "tsc-slot.cjs"), str(fake)]
+    t0 = time.time()
+    procs = [subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+    errs = [pr.communicate(timeout=60)[1] for pr in procs]
+    took = time.time() - t0
+    check(took >= 1.4, f"one slot: two 0.7 s typechecks must run one after the other (took {took:.2f} s)")
+    check(any("waits for a host-wide typecheck slot" in x for x in errs), "the second one says it waits")
+    check(not list((e.tmp / "slots").glob("slot*")), "slots released on exit")
+
+
+SCENARIOS = [sc_convergence_stop, sc_attempt_caps, sc_cannot_reproduce_closes, sc_no_change_in_loop_goes_to_recheck,
+             sc_verify_first, sc_gate_mechanical, sc_rounds_cycle, sc_later_failure_supersedes_pass,
+             sc_converge_stall_never_unverifiable, sc_hands_on_stale_release, sc_writers_by_memory, sc_triage,
+             sc_completion_guard, sc_crash_loop, sc_no_progress, sc_overseer_limits, sc_disk_wire, sc_tsc_slot]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--bindir", default=str(HERE))
+    ap.add_argument("-k", help="run scenarios whose name contains this")
+    args = ap.parse_args()
+    bindir = Path(args.bindir).resolve()
+    sys.path.insert(0, str(bindir))
+    core = load(bindir, "pipeline_core")
+    wires = load(bindir, "watchdog_wires")
+    chosen = [s for s in SCENARIOS if not args.k or args.k in s.__name__]
+    for sc in chosen:
+        env = Env(core, wires, bindir)
+        try:
+            sc(env)
+            print(f"  ok  {sc.__name__}")
+        except Exception as exc:  # report the first failure with its location
+            print(f"replay-test: FAIL {sc.__name__}: {type(exc).__name__}: {exc}")
+            traceback.print_exc(limit=3)
+            return 1
+        finally:
+            env.close()
+    print(f"replay-test: PASS {len(chosen)}/{len(chosen)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

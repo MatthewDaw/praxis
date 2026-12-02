@@ -1,0 +1,13 @@
+[Unit]
+Description=@PREFIX@ boot recovery (clear stale leases and locks, start lane stacks in order)
+Before=timers.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=AUDIT_RUNNER_ROOT=@ROOT@ AUDIT_UNIT_PREFIX=@PREFIX@
+ExecStart=@BOOT_CMD@
+TimeoutStartSec=420
+
+[Install]
+WantedBy=default.target

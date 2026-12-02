@@ -18,7 +18,29 @@ an unrecorded pass. Confirm the explicit project and tenant before writes.
 Fix tickets follow FIND → CLAIM → RESOLVE applicable checks by query → BUILD →
 VERIFY external signals → FINISH. Do not place authored check lists on tickets.
 
-For any long local audit, run it with the durable launchd runner in `references/durable-local-runner.md` (a supervisor that takes one bounded, ephemeral `codex exec --ignore-user-config` turn of up to four cases every 45 seconds against a pinned disposable stack, plus a separate repair queue). Do not run a long audit as an interactive looping agent session; that is the slow path. A working template is in `references/durable-runner-template/`.
+## Phases (in order; each has its reference)
+
+| Phase | Reference | Gate to the next phase |
+|---|---|---|
+| 0. Harness and reusable fixtures | [phase0-harness-and-fixtures.md](references/phase0-harness-and-fixtures.md) | `init --require-readiness`, then `record-readiness` passes; `host-preflight.sh` all PASS |
+| 1. Discovery (smoke pass, full audit) | [discovery.md](references/discovery.md) and the sections below | every original has a verdict; the balancer enters repair-only mode |
+| 2. Repair loop | [repair-loop.md](references/repair-loop.md) | queue drained or every case settled |
+| 3. Review and verification | [review-and-verification.md](references/review-and-verification.md) | every landed repair verified in a browser |
+| 4. Final pass in rounds, close | [final-pass-and-close.md](references/final-pass-and-close.md) | `completion_blockers()` empty; ledger `advance` with `open_work: []` |
+
+Repair and verification start as soon as discovery finds the first failure and run in parallel with it. Rules
+that hold everywhere: could not reproduce = passed; the same failure twice becomes an owner question, never a
+silent cap; writers verify in a real browser before submitting; owner decisions go into `owner-rules.md`, which
+both writer and reviewer prompts carry; never wait for the owner on pipeline breakage. Every problem past runs hit,
+with its permanent fix and what enforces it, is in [incident-ledger.md](references/incident-ledger.md).
+
+For any long audit, run the durable runner in `references/durable-local-runner.md`: on Linux/WSL, systemd user
+units for lanes, repair wake, watchdog, guard and an hourly overseer, using the generic modules in
+`references/durable-runner-template/` (`pipeline_core.py`, `watchdog_wires.py`, `replay-test.py`, `tsc-slot.cjs`,
+`memguard.py`, unit templates, prompts); on macOS, the launchd example. Do not run a long audit as an interactive
+looping agent session, and never under tmux, nohup or a subagent; that is the slow, fragile path. Any change to
+pipeline code passes `replay-test.py --bindir <staging>` before it is installed, with a backup and an ops-notes undo
+line.
 
 ## Prepare and audit
 
@@ -278,7 +300,12 @@ checkout or long-lived lanes the owner keeps (for MVPVU: `website-2` and `ui-lan
 
 ## Fix, deploy and re-audit
 
-Freeze the initial audit report and failed case IDs before fixing. Create located
+Freeze the initial audit report and failed case IDs before fixing. A frozen failure settles by a passing
+re-audit (a pass carries across deployments unless a later attempt failed), by `resolve --kind cannot_reproduce`
+(counts as passed), or by `resolve --kind owner_question` (refused unless two attempts failed the same way);
+`resolve --kind reopen` applies an owner answer. Fix evidence covers only failures still open. Closing the
+re-audit requires `"open_work": []` in the `advance` input: list any live lease, gate check, held failure or
+sweep there and the ledger refuses to close. Create located
 Praxis fix tickets with reproduction steps and evidence. Repair application defects
 locally and add focused regressions using the captured browser behavior. The healer
 may repair demonstrated selector or harness errors; it must not skip a case, remove

@@ -1,0 +1,9 @@
+[Unit]
+Description=@PREFIX@ watchdog (trip wires, one pass)
+
+[Service]
+Type=oneshot
+Environment=AUDIT_RUNNER_ROOT=@ROOT@ AUDIT_UNIT_PREFIX=@PREFIX@
+ExecStart=/usr/bin/python3 @ROOT@/bin/watchdog_wires.py
+MemoryMax=300M
+TimeoutStartSec=300

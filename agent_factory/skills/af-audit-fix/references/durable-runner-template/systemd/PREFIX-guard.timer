@@ -1,0 +1,11 @@
+[Unit]
+Description=@PREFIX@ watchdog guard wake
+
+[Timer]
+OnBootSec=90s
+OnActiveSec=10s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,21 @@
+{
+  "run": "example-audit-run",
+  "unit_prefix": "example-audit",
+  "max_attempts": 2,
+  "final_pass_attempts": 2,
+  "cannot_reproduce": "close",
+  "verify_first_always": true,
+  "writers": {"max": 6, "floor_mb": 3500, "per_writer_mb": 1500, "starts_per_wake": 2},
+  "hands_on_stale_s": 1800,
+  "stall_skip_s": 360,
+  "window": {"min": 6, "max": 20},
+  "neighbors_per_unit": 1,
+  "disk": {"linux_stop_gb": 20, "host_stop_gb": 15},
+  "timers": ["repair", "guard", "overseer"],
+  "tip_health_cmd": ["python3", "bin/boot-check.py", "--ref", "landing"],
+  "tip_ref_cmd": ["git", "-C", "repo.git", "rev-parse", "landing"],
+  "gate": {"max_files": 8, "max_lines": 150, "max_packages": 2,
+           "source_re": "^(apps|packages)/[^/]+/(src|tests)/"},
+  "owner_rules": "owner-rules.md",
+  "speed_targets": {"/schedule": 2.0, "/messages": 2.5}
+}

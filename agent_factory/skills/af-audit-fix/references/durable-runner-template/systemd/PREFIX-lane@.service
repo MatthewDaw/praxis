@@ -1,0 +1,17 @@
+[Unit]
+Description=@PREFIX@ lane %i disposable app stack (own database, API, worker, web)
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Environment=AUDIT_RUNNER_ROOT=@ROOT@ AUDIT_UNIT_PREFIX=@PREFIX@
+ExecStart=@LANE_CMD@ %i
+Restart=on-failure
+RestartSec=20
+# Measured: one full stack peaked at 2.8 GB. A cap keeps one runaway stack from taking the host.
+MemoryMax=2900M
+MemoryHigh=2600M
+TasksMax=1500
+TimeoutStartSec=600
+KillMode=control-group

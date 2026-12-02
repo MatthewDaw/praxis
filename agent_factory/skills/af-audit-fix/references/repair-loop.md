@@ -1,0 +1,63 @@
+# The repair loop
+
+Failures from discovery and from the final pass go through one loop: repair queue -> writer (verify first) ->
+landing gate (mechanical rules + reviewer, review-fix in place) -> browser verification. The decision rules are
+code in `durable-runner-template/pipeline_core.py`; this file explains them. Verification and the gate are in
+`review-and-verification.md`, the final pass and closing in `final-pass-and-close.md`.
+
+## What went wrong, what we do now
+
+| What went wrong | What we do now |
+|---|---|
+| Repairs could not keep up: ~13 landed/h against ~20/h discovered, a queue of ~260 ("unacceptably slow") | Writers run in parallel in one shared repair worktree with per-file claims (a hook refuses a file another writer holds), each committing only its own files; writer count follows the memory balancer (6 on a 24 GB host) |
+| 11 of 25 repair turns were OOM-killed by a typecheck larger than the turn's memory cap; attempts charged | Turn cap with `OOMPolicy=continue` (the overrunning child dies, the turn survives); host-wide typecheck slots (`tsc-slot.cjs`); attempts lost to OOM, auth or API outages are refunded |
+| Writers claimed "already fixed" or "could not reproduce" because their verification stack was broken (API down 9 h, sign-in 500) | The repair verification stack has an API monitor and a gap-restart; the worker prompt tells writers to report a broken stack as infrastructure, not as could-not-reproduce |
+| Could-not-reproduce claims were rejected and requeued over and over (181 rejected no-change claims; 141 of 202 "fixed by an unlanded commit" claims named a commit that had already landed) | Owner rule: could not reproduce = passed. A first no-change result closes the case at once (no recheck, no attempt, not on the owner list). Inside the convergence loop it goes straight to a browser recheck on the tip: pass closes it, failure requeues it with "THE FAILURE REPRODUCES ON THE TIP" |
+| Test-only "fixes" landed or looped | The gate rejects a test-only change unless it carries a `no_change_proof`; the writer prompt says a product change is required |
+| Workers fixed the wrong dialog because nobody ran the real check before landing | Verify first: a writer runs the case's own recheck steps in a real browser on its patched build and attaches passing `recheck_evidence`; without it the attempt is not submitted |
+| Silent attempt caps: 100 cases marked "unfixable" after one attempt; cases "exhausted" with no question for anyone | Convergence rule instead of caps: no attempt cap, but the same failure signature twice stops the case with a concrete owner question (needs-design + owner list). `af_audit_fix resolve --kind owner_question` refuses a question without two matching failures |
+| Owner decisions lived only in chat, so writers and the reviewer kept re-litigating them | `owner-rules.md` (one dated bullet per decision) is pasted into the writer prompt AND the reviewer prompt; an outdated test assertion the owner overruled is named exactly in the case handoff so the gate allows that one line |
+| Hands-on repairs (a person or a coordinator agent fixing a hard case) and automatic writers collided on the shared stack | Hands-on leases: no automatic writer, no cap, a heartbeat file; a stack hold keeps writers off the verification stack while the hands-on repair owns it; the watchdog releases a hands-on lease whose heartbeat is 30 min stale back to the pipeline |
+| 90 pending reverts of rejected repairs blocked 66 queued cases; the work branch sat 222 commits behind the landing tip | Tree upkeep runs alongside the gate; the work-branch rebase drops landed and dead commits, keeps every conflicting one under `refs/audit-kept/`, requeues only a live candidate (no charge); writers pause for a writer-free rebase window after 40 min of lag; a conflicting revert older than 30 min is dropped (logged) and its case repaired on top |
+| Many speed cases each tried a local tweak and failed against the same root cause | Shared-root-cause fixes: when several cases fail the same way (page speed through the app shell, a shared query), one change fixes the shared cause and lists every case it covers; a triage sweep then rechecks them all |
+| Old failures were repaired that already passed on the current tip | Triage sweep before repairing old failures: queued cases that never had a repair land are first checked on the current tip; passing ones close, failing ones are repaired with fresh evidence |
+| A new feature slice landed code that tsc accepted but the runtime could not load; every stack died | The worker prompt and the gate both run a boot check of the runtime the way the stacks start it (see review-and-verification.md) |
+| Workers wanted migrations and were forbidden; real fixes could not land | Migrations are allowed when additive only (new tables, nullable or defaulted columns), declared in result.json, with a migration test, one migration case in flight at a time; the gate rejects destructive SQL and edits of existing migrations |
+
+## Lease states
+
+`new -> running -> candidate -> landed -> (verified) | retry | failing | needs-design | closed-cannot-reproduce`
+
+Flags: `converge` (no cap; convergence rule), `owner_hands_on` (no automatic writer; heartbeat), `final_pass`
+(a failure found by the final pass), `triage` / `no_change_routed` (checked on the tip without a change).
+
+## Speed cases
+
+Speed targets are the owner's per-page numbers (`pipeline.json` `speed_targets`), measured as content-ready in a
+real browser on the lane stack, before and after. A real product change is required (render path, data fetching,
+the shared shell); a timeout or test change is not a fix. Speed work gets at most two rounds per case unless the
+owner says otherwise; then it is an owner question with the measured numbers, never a silent "exhausted".
+
+## Owner decisions: the mechanism
+
+1. The coordinator asks the owner only real product or policy questions (the owner list), batched.
+2. Each answer becomes one dated bullet in `owner-rules.md`; affected handoffs get an `owner_decision` note (and
+   `owner_outdated_assertions` when a test line is now wrong); settled cases are resolved in the ledger
+   (`resolve --kind reopen --owner_answer ...` to repair under the answer, or closed).
+3. The repair driver and the gate read `owner-rules.md` on every turn; no restart needed.
+4. Never ask the owner about: could-not-reproduce (it is a pass), pipeline breakage (fix it), anything the rules
+   already answer, or results that labels and the stated rules decide.
+
+## Install discipline for pipeline code
+
+Every change to a pipeline script: copy to `shared/staging-<name>/`, edit, compile, run
+`replay-test.py --bindir <staging>` (must PASS; add a scenario for a path it does not cover, failing on the old
+code first), back up the live file under `shared/deploy-backups/<name>-<ts>/`, `mv -f` into place, and append one
+`ops-notes.md` line with the exact undo command. Long-lived processes are restarted only between cases. A change
+patched live once broke every recheck for 40 minutes; this rule exists because of it.
+
+## Bringing landed fixes to the owner's localhost
+
+When the owner wants the fixes locally: merge the landing branch into the owner's local branch (never push without
+being asked), run the new migrations against the local database, restart the local API and worker (and the web dev
+server if its config changed), then open one fixed page to confirm it serves the new code.

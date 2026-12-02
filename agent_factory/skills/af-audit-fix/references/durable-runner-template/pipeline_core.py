@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""Decision rules of the repair -> landing gate -> verification -> final pass -> close pipeline.
+
+Stdlib only. Every rule here was earned on a real multi-day audit (see ../repair-loop.md,
+../review-and-verification.md and ../final-pass-and-close.md for the why). The drivers (repair queue,
+landing gate, recheck runner, watchdog) call these functions; they never re-implement a rule.
+
+State lives under <root>/shared as small JSON files, so a crash or restart resumes exactly:
+  leases/<case>.json       repair lease: state, attempts, flags (converge, owner_hands_on, final_pass, ...)
+  handoffs/<case>.json     the failing case for a writer: case result, notes, owner decisions
+  candidates/<case>.json   a writer's finished change waiting at the landing gate
+  recheck-state.json       {"cases": {case: {"state": ...}}} browser verification state
+  final-pass.json          the final pass in rounds (mode, round, phase, tip, passed, stalls, ...)
+  held.json                final-pass failures held until the current sweep ends
+  decisions.jsonl          one line per gate/routing decision (landed, rejected, closed-cannot-reproduce, ...)
+  needs-design.jsonl       owner questions (convergence stops and design questions)
+  owner-list.jsonl         the owner-facing list of cases that need a person
+  tracked-cases.json       {"cases": [...]} every case the run promised to settle
+  handson-heartbeat/<case> touched by whoever repairs a hands-on case
+  stack-hold.json          {"until"}: automatic writers wait (a hands-on repair owns the verification stack)
+  sweep-hold.json          {"until", "why"}: the next sweep waits (e.g. a shared root-cause fix is landing)
+  run-complete.json        written only by complete_check() when completion_blockers() is empty
+
+Configuration: <root>/pipeline.json (see pipeline.example.json); every key has a default here.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+DEFAULTS = {
+    "run": "audit-run",
+    "unit_prefix": "audit-run",
+    "max_attempts": 2,                 # ordinary repair attempts per case before it is failing
+    "final_pass_attempts": 2,          # attempts for a failure the final pass found
+    "cannot_reproduce": "close",       # "close": CNR closes the case as passed at once; "recheck": always browser-recheck first
+    "writers": {"max": 6, "floor_mb": 3500, "per_writer_mb": 1500, "starts_per_wake": 2},
+    "hands_on_stale_s": 1800,
+    "stall_skip_s": 360,               # a sweep check with no progress this long is skipped for this sweep
+    "window": {"min": 6, "max": 20},
+    "neighbors_per_unit": 1,
+    "gate": {"max_files": 8, "max_lines": 150, "max_packages": 2,
+             "source_re": r"^(apps|packages)/[^/]+/(src|tests)/",
+             "forbidden_re": r"(^|/)(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|tsconfig[^/]*\.json|vite\.config\.[cm]?[jt]s|vitest\.config\.[cm]?[jt]s|playwright\.config\.[cm]?[jt]s|\.github/|Dockerfile)",
+             "test_re": r"\.(test|spec)\.[cm]?[jt]sx?$|/tests?/|/__tests__/"},
+}
+
+ACTIVE = ("new", "retry", "running", "candidate")
+SETTLED_OK = ("passed", "closed", "needs-design")
+CNR = "closed-cannot-reproduce"
+_NOT_A_FAILURE = re.compile(r"refunded|usage limit|infrastructure|not charged|hands-on|released to the pipeline|"
+                            r"routed to a browser recheck|triage sweep|owner decision", re.I)
+WEAKENING = re.compile(r"\.(skip|only|todo)\(|\bx(it|describe)\(|@ts-(ignore|expect-error|nocheck)|eslint-disable|istanbul ignore|c8 ignore|"
+                       r"toBeTruthy\(\)|toBeDefined\(\)|expect\(true\)|expect\.anything\(\)|\.not\.toThrow\(\)")
+
+
+def now() -> float:
+    return time.time()
+
+
+def rj(path: Path, default):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def wj(path: Path, value) -> None:
+    """Atomic JSON write: a reader never sees half a file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(value, indent=1, sort_keys=True))
+    tmp.replace(path)
+
+
+def append_jsonl(path: Path, row: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        handle.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def rows(path: Path) -> list[dict]:
+    try:
+        return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    except OSError:
+        return []
+
+
+def failure_sig(note) -> str | None:
+    """Why an attempt failed, with numbers, hashes and attempt counters masked; None when the note is not a failure."""
+    text = str(note or "").strip()
+    if not text or _NOT_A_FAILURE.search(text):
+        return None
+    text = re.sub(r"^final pass failure \(repair attempt \d+ of \d+\):\s*", "", text, flags=re.I)
+    text = re.sub(r"[0-9a-f]{7,40}|\d+", "#", text.lower())
+    return re.sub(r"\s+", " ", text)[:140].strip() or None
+
+
+def merge(base: dict, extra: dict) -> dict:
+    out = dict(base)
+    for key, value in (extra or {}).items():
+        out[key] = merge(out[key], value) if isinstance(value, dict) and isinstance(out.get(key), dict) else value
+    return out
+
+
+class Pipeline:
+    def __init__(self, root, config: dict | None = None):
+        self.root = Path(root)
+        self.sh = self.root / "shared"
+        self.cfg = merge(DEFAULTS, rj(self.root / "pipeline.json", {}) if config is None else config)
+        self.leases = self.sh / "leases"
+        self.handoffs = self.sh / "handoffs"
+        self.candidates = self.sh / "candidates"
+        self.recheck_file = self.sh / "recheck-state.json"
+        self.final_file = self.sh / "final-pass.json"
+        self.held_file = self.sh / "held.json"
+        self.decisions = self.sh / "decisions.jsonl"
+        self.needs_design = self.sh / "needs-design.jsonl"
+        self.owner_list = self.sh / "owner-list.jsonl"
+        self.converge_log = self.sh / "convergence-log.jsonl"
+        self.heartbeats = self.sh / "handson-heartbeat"
+        self.stack_hold = self.sh / "stack-hold.json"
+        self.sweep_hold = self.sh / "sweep-hold.json"
+        self.tracked = self.sh / "tracked-cases.json"
+        self.complete_file = self.sh / "run-complete.json"
+        self.blockers_file = self.sh / "completion-blockers.json"
+
+    # ---- small state accessors -------------------------------------------------------------------
+    def lease(self, case: str) -> dict:
+        return rj(self.leases / f"{case}.json", {})
+
+    def save_lease(self, case: str, lease: dict) -> None:
+        wj(self.leases / f"{case}.json", lease)
+
+    def all_leases(self) -> dict:
+        return {p.stem: rj(p, {}) for p in sorted(self.leases.glob("*.json"))}
+
+    def handoff(self, case: str) -> dict:
+        return rj(self.handoffs / f"{case}.json", {})
+
+    def recheck(self) -> dict:
+        return rj(self.recheck_file, {"cases": {}})
+
+    def set_recheck(self, case: str, **fields) -> None:
+        st = self.recheck()
+        st["cases"].setdefault(case, {}).update(fields)
+        wj(self.recheck_file, st)
+
+    def final(self) -> dict:
+        return rj(self.final_file, {})
+
+    def decide(self, case: str, decision: str, **fields) -> None:
+        append_jsonl(self.decisions, {"ts": now(), "case": case, "decision": decision, **fields})
+
+    # ---- attempts and convergence ----------------------------------------------------------------
+    def attempt_cap(self, lease: dict) -> int:
+        """Converge and hands-on cases have no cap: they stop only by the convergence rule (the same failure twice)."""
+        if lease.get("owner_hands_on") or lease.get("converge"):
+            return 10 ** 6
+        if lease.get("final_pass"):
+            return int(self.cfg["final_pass_attempts"])
+        return int(self.cfg["max_attempts"])
+
+    def converge_gate(self, case: str) -> str | None:
+        """Call before every new writer attempt on a converge lease. Records why the previous attempt failed;
+        the same failure twice stops the case with a concrete owner question instead of another blind attempt."""
+        lease = self.lease(case)
+        if not lease.get("converge") or not lease.get("attempts"):
+            return None
+        sig = failure_sig(lease.get("last_note"))
+        if not sig:
+            return None
+        seen = lease.setdefault("fail_sigs", [])
+        if sig not in seen:
+            seen.append(sig)
+            self.save_lease(case, lease)
+            return None
+        res = (self.handoff(case).get("case") or {}).get("result") or {}
+        question = (f"{case} failed twice for the same reason after {lease.get('attempts')} repair attempts: "
+                    f"{str(lease.get('last_note'))[:260]}. For {res.get('route') or 'the reported page'} as "
+                    f"{res.get('role') or 'the audited role'}: does the expectation still hold (expected: "
+                    f"{str(res.get('expected') or 'see scenario')[:200]}), and if so what must the product do differently "
+                    f"from the repairs tried? If not, which behavior is correct?")
+        lease.update(state="needs-design", converge_stopped=now(), question=question)
+        self.save_lease(case, lease)
+        append_jsonl(self.needs_design, {"ts": now(), "case": case, "kind": "convergence-stop", "question": question})
+        append_jsonl(self.owner_list, {"ts": now(), "case": case, "why": "the same failure twice", "question": question})
+        append_jsonl(self.converge_log, {"ts": now(), "case": case, "event": "convergence-stop", "sig": sig})
+        return question
+
+    def charge(self, case: str, note: str) -> str:
+        """A failed attempt: count it, keep the reason, and settle the lease if its cap is reached."""
+        lease = self.lease(case)
+        lease["attempts"] = int(lease.get("attempts") or 0) + 1
+        lease["last_note"] = note
+        lease["state"] = "failing" if lease["attempts"] >= self.attempt_cap(lease) else "retry"
+        self.save_lease(case, lease)
+        return lease["state"]
+
+    # ---- writer results: verify first, cannot reproduce, no-change claims -----------------------
+    @staticmethod
+    def verify_first(result: dict, turn_dir) -> str | None:
+        """The writer ran the case's own recheck steps in a real browser on its patched build and they passed.
+        None when satisfied, else the reason the attempt is not submitted."""
+        ev = (result or {}).get("recheck_evidence")
+        if not isinstance(ev, dict):
+            return "no recheck_evidence (run the case's own recheck steps on the patched build in a browser first)"
+        if ev.get("passed") is not True:
+            return "recheck_evidence does not say passed: the case's own steps still fail on the patched build"
+        if not [s for s in ev.get("steps") or [] if str(s).strip()]:
+            return "recheck_evidence lists no steps"
+        files = [Path(str(f)) for f in ev.get("evidence") or []]
+        if not any((f if f.is_absolute() else Path(turn_dir) / f).exists() for f in files):
+            return "recheck_evidence names no existing evidence file"
+        return None
+
+    def on_writer_result(self, case: str, result: dict, turn_dir) -> str:
+        """Route a finished writer turn. Returns the route taken:
+        candidate | cannot-reproduce-closed | routed-to-recheck | not-submitted."""
+        lease = self.lease(case)
+        changed = [f for f in result.get("changed_files") or [] if not re.search(self.cfg["gate"]["test_re"], f)]
+        no_change = not changed
+        if no_change and result.get("needs_design"):
+            lease.update(state="needs-design", question=result["needs_design"])
+            self.save_lease(case, lease)
+            append_jsonl(self.needs_design, {"ts": now(), "case": case, "kind": "writer", "question": result["needs_design"]})
+            append_jsonl(self.owner_list, {"ts": now(), "case": case, "why": "design question", "question": result["needs_design"]})
+            return "needs-design"
+        if no_change:
+            in_loop = lease.get("converge") or lease.get("final_pass") or lease.get("owner_hands_on")
+            if self.cfg["cannot_reproduce"] == "close" and not in_loop and not lease.get("no_change_routed"):
+                self.close_cannot_reproduce(case, result.get("summary") or "writer could not reproduce")
+                return "cannot-reproduce-closed"
+            self.route_no_change(case, result.get("summary") or "no product change")
+            return "routed-to-recheck"
+        if lease.get("converge") or lease.get("final_pass") or self.cfg.get("verify_first_always", True):
+            why = self.verify_first(result, turn_dir)
+            if why:
+                self.charge(case, "verify-first: " + why)
+                return "not-submitted"
+        lease["state"] = "candidate"
+        self.save_lease(case, lease)
+        wj(self.candidates / f"{case}.json", {"case": case, "ts": now(), "files": result.get("changed_files"),
+                                              "no_change_proof": result.get("no_change_proof")})
+        return "candidate"
+
+    def close_cannot_reproduce(self, case: str, why: str) -> None:
+        """Owner rule: could not reproduce = passed. No recheck, no attempt charged, not on the owner list."""
+        lease = self.lease(case)
+        lease.update(state="landed", closed_cannot_reproduce=now(), last_note=f"closed: could not reproduce ({why})"[:200])
+        self.save_lease(case, lease)
+        self.set_recheck(case, state=CNR, closed_ts=now(), reason=str(why)[:300])
+        self.decide(case, CNR, reasons=[str(why)[:300]])
+
+    def route_no_change(self, case: str, why: str) -> None:
+        """A no-change claim inside the loop goes straight to a browser recheck on the current tip (the next sweep),
+        never reject-and-requeue: pass -> closed as passed; fail -> requeued with "the failure reproduces"."""
+        lease = self.lease(case)
+        lease.update(state="landed", landed=now(), no_change_routed=True,
+                     no_change_routes=int(lease.get("no_change_routes") or 0) + 1,
+                     last_note=f"routed to a browser recheck on the tip (no change: {why})"[:200])
+        self.save_lease(case, lease)
+        self.set_recheck(case, state="landed", landed_ts=now(), kind="no-change", note=str(why)[:300])
+        self.decide(case, "recheck-without-change", reasons=[str(why)[:300]])
+
+    # ---- the landing gate's mechanical rules -----------------------------------------------------
+    def gate_mechanical(self, files: list[str], added_lines: list[str], result: dict, changed_lines: int) -> list[str]:
+        """Reasons the gate rejects before the reviewer model reads the diff. Empty list = go on to the reviewer."""
+        g = self.cfg["gate"]
+        reasons = []
+        product = [f for f in files if not re.search(g["test_re"], f)]
+        tests = [f for f in files if re.search(g["test_re"], f)]
+        if not product and not (result or {}).get("no_change_proof"):
+            reasons.append("test-only change without a no_change_proof: a test cannot repair a product failure")
+        if product and not tests:
+            reasons.append("product change without an added or updated regression test")
+        if len(files) > g["max_files"] or changed_lines > g["max_lines"]:
+            reasons.append(f"scope: {len(files)} files / {changed_lines} lines (limit {g['max_files']} / {g['max_lines']})")
+        bad = [f for f in files if re.search(g["forbidden_re"], f) or not re.search(g["source_re"], f)]
+        if bad:
+            reasons.append("scope: files outside the repairable source tree: " + ", ".join(bad[:5]))
+        packages = {"/".join(f.split("/")[:2]) for f in files}
+        if len(packages) > g["max_packages"]:
+            reasons.append(f"scope: {len(packages)} packages (limit {g['max_packages']})")
+        weak = [line for line in added_lines if WEAKENING.search(line)]
+        if weak:
+            reasons.append("test weakening: " + weak[0][:120])
+        return reasons
+
+    # ---- hands-on repairs -------------------------------------------------------------------------
+    def heartbeat_age(self, case: str, t: float | None = None) -> float:
+        """Seconds since the hands-on heartbeat; with none ever written, since the lease went hands-on (or the epoch)."""
+        t = t or now()
+        try:
+            return t - (self.heartbeats / case).stat().st_mtime
+        except OSError:
+            return t - float(self.lease(case).get("hands_on_since") or 0)
+
+    def stack_held(self, t: float | None = None) -> bool:
+        hold = rj(self.stack_hold, {})
+        return bool(hold) and float(hold.get("until") or 0) > (t or now())
+
+    def release_stale_hands_on(self, t: float | None = None, ages: dict | None = None, dry: bool = False) -> dict:
+        """Watchdog wire hands-on-stale: a hands-on lease waiting in new/retry whose heartbeat is older than the limit
+        goes to the pipeline as a converge lease (verify-first writer, no cap). With no fresh heartbeat left, the stack
+        hold is released too. ages={case: seconds} simulates heartbeat ages."""
+        t = t or now()
+        limit = self.cfg["hands_on_stale_s"]
+        released, fresh = [], []
+        for case, lease in self.all_leases().items():
+            if not lease.get("owner_hands_on"):
+                continue
+            age = (ages or {}).get(case, self.heartbeat_age(case, t))
+            if age < limit:
+                fresh.append(case)
+                continue
+            if lease.get("state") not in ("new", "retry"):
+                continue
+            released.append({"case": case, "age_min": round(age / 60, 1)})
+            if not dry:
+                lease.update(owner_hands_on=False, converge=True, hands_on_released=t, pre_release_note=lease.get("last_note"),
+                             last_note=f"hands-on heartbeat {int(age // 60)} min old; released to the pipeline")
+                self.save_lease(case, lease)
+                append_jsonl(self.converge_log, {"ts": t, "case": case, "event": "hands-on-released"})
+        hold_release = self.stack_hold.exists() and not fresh
+        if hold_release and not dry:
+            self.stack_hold.replace(self.sh / f"stack-hold.released-{int(t)}.json")
+        return {"released": released, "fresh": fresh, "stack_hold_released": hold_release}
+
+    # ---- writer count by memory ------------------------------------------------------------------
+    def writers_allowed(self, mem_available_mb: int, running: int, sweep_running: bool = False) -> int:
+        """How many NEW writers may start this wake. None during a final-pass sweep or behind a stack hold.
+        Each start reserves per_writer_mb above the floor, so the next wake sees its effect before adding more."""
+        w = self.cfg["writers"]
+        if sweep_running or self.stack_held() or (self.sh / "repair-paused").exists() or (self.sh / "disk-paused").exists():
+            return 0
+        room = max(0, (mem_available_mb - w["floor_mb"]) // w["per_writer_mb"])
+        return int(max(0, min(w["max"] - running, w["starts_per_wake"], room)))
+
+    # ---- triage: re-check old failures on the current tip before repairing them -----------------
+    def triage(self, cases: list[str]) -> list[str]:
+        """Queued cases that never had a repair land are sent to the next sweep as a browser check on the tip first;
+        many already pass (fixed by a shared change). pass -> closed as passed; fail -> requeued with fresh evidence."""
+        out = []
+        for case in cases:
+            lease = self.lease(case)
+            if lease.get("state") not in ("new", "retry") or lease.get("owner_hands_on"):
+                continue
+            lease.update(state="landed", triage=True, pre_triage_state=lease.get("state"),
+                         last_note="triage sweep: checked on the current tip before any repair")
+            self.save_lease(case, lease)
+            self.set_recheck(case, state="landed", kind="triage", landed_ts=now())
+            out.append(case)
+        return out
+
+    # ---- final pass in rounds --------------------------------------------------------------------
+    def case_status(self, case: str, fr: dict, cs: dict, lease: dict, held: dict) -> str:
+        """passed | closed | failing | unverifiable | needs-design (settled) | held | repairing | open."""
+        if case in (fr.get("passed") or {}):
+            return "passed"
+        if cs.get("state") == CNR:
+            return "closed"
+        if case in (fr.get("unverifiable") or {}):
+            return "unverifiable"
+        if lease.get("state") == "needs-design":
+            return "needs-design"
+        if lease.get("state") == "failing" or cs.get("state") == "failed-after-repair":
+            return "failing"
+        if case in held:
+            return "held"
+        if lease.get("state") in ACTIVE or (self.candidates / f"{case}.json").exists():
+            return "repairing"
+        return "open"
+
+    def universe(self, fr: dict) -> list[str]:
+        originals = list(fr.get("originals") or [])
+        seen = set(originals)
+        return originals + sorted(c for c, l in self.all_leases().items() if l.get("final_pass") and c not in seen)
+
+    def start_final_pass(self, originals: list[str]) -> dict:
+        fr = {"mode": "rounds", "round": 0, "phase": "fix", "originals": sorted(originals), "passed": {}, "cases": {},
+              "stalls": {}, "unverifiable": {}, "rounds": [], "started_ts": now()}
+        wj(self.final_file, fr)
+        return fr
+
+    def start_sweep(self, tip: str, touched_units: dict, original_verdicts: dict) -> dict:
+        """Freeze `tip` for a sweep over ONLY the cases still needing verification, plus one neighbor per unit touched by
+        a repair that landed since the previous sweep froze. touched_units: {unit: [passed-originally sub-checks]}.
+        No case left -> phase done."""
+        fr, st, held, leases = self.final(), self.recheck(), rj(self.held_file, {}), self.all_leases()
+        cases = [c for c in self.universe(fr)
+                 if self.case_status(c, fr, st["cases"].get(c, {}), leases.get(c, {}), held) == "open"]
+        if not cases:
+            fr.update(phase="done", done_ts=now())
+            wj(self.final_file, fr)
+            return fr
+        exclude = set(cases) | set(fr.get("passed") or {})
+        neighbors = []
+        for unit in sorted(touched_units):
+            pool = [s for s in touched_units[unit] if original_verdicts.get(s) == "passed" and s not in exclude and s not in neighbors]
+            neighbors += pool[: self.cfg["neighbors_per_unit"]]
+        fr.update(phase="sweep", round=int(fr.get("round") or 0) + 1, tip=tip, frozen_ts=now(), run_cases=cases,
+                  run_neighbors=neighbors, progress={})
+        wj(self.final_file, fr)
+        return fr
+
+    def record_verdict(self, case: str, verdict: str, tip: str) -> None:
+        """One sweep verdict. A pass is carried to every later build; a failure on a later build supersedes an older pass."""
+        fr = self.final()
+        fr.setdefault("cases", {})[case] = {"verdict": verdict, "build": tip, "round": fr.get("round"), "ts": now()}
+        fr.setdefault("progress", {})[case] = now()
+        if verdict == "passed":
+            fr.setdefault("passed", {})[case] = {"build": tip, "round": fr.get("round")}
+            self._unstall(fr, case)
+            wj(self.final_file, fr)
+            cs = self.recheck()["cases"].get(case, {})
+            if cs.get("state") in ("landed", "rechecking"):
+                self.set_recheck(case, state="repaired" if not cs.get("kind") in ("no-change", "triage") else CNR,
+                                 recheck_verdict=f"passed in final-pass sweep {fr.get('round')}", recheck_tip=tip)
+                if cs.get("kind") in ("no-change", "triage"):
+                    lease = self.lease(case)
+                    lease.update(state="landed", closed_cannot_reproduce=now())
+                    self.save_lease(case, lease)
+                    self.decide(case, CNR, reasons=["passed its browser check on the tip without a change"])
+            return
+        if verdict == "failed":
+            fr.get("passed", {}).pop(case, None)   # a later failure supersedes a carried pass
+            self._unstall(fr, case)
+            wj(self.final_file, fr)
+            self.final_failed(case, f"final-pass sweep {fr.get('round')} on {tip[:12]} failed")
+            return
+        self.note_stall(fr, case, f"{verdict} verdict")
+        wj(self.final_file, fr)
+
+    def note_stall(self, fr: dict, case: str, why: str) -> None:
+        """Not verified in this sweep (stalled or blocked). The second sweep without a verdict settles it unverifiable,
+        except for converge and hands-on cases, which are simply rerun in the next sweep."""
+        stalls = fr.setdefault("stalls", {}).setdefault(case, [])
+        if any(s.get("round") == fr.get("round") for s in stalls):
+            return
+        stalls.append({"round": fr.get("round"), "why": str(why)[:200], "ts": now()})
+        lease = self.lease(case)
+        if len({s.get("round") for s in stalls}) >= 2 and not (lease.get("converge") or lease.get("owner_hands_on")):
+            fr.setdefault("unverifiable", {})[case] = {"why": "; ".join(s["why"] for s in stalls)[:600], "ts": now()}
+
+    @staticmethod
+    def _unstall(fr: dict, case: str) -> None:
+        stalls = (fr.get("stalls") or {}).get(case)
+        if stalls:
+            stalls[:] = [s for s in stalls if s.get("round") != fr.get("round")]
+
+    def skip_stalled(self, open_checks: dict, t: float | None = None) -> list[str]:
+        """open_checks: {case: last progress ts}. A check with no progress for stall_skip_s is skipped for this sweep
+        (the caller stops its turn), counted as a stall, and rerun in the next sweep. Stalls never count as failures."""
+        t = t or now()
+        fr = self.final()
+        skipped = [c for c, ts in open_checks.items() if t - ts >= self.cfg["stall_skip_s"]]
+        for case in skipped:
+            self.note_stall(fr, case, f"no progress for {int((t - open_checks[case]) // 60)} min")
+        if skipped:
+            wj(self.final_file, fr)
+        return skipped
+
+    def sweep_left(self, fr: dict | None = None) -> list[str]:
+        fr = self.final() if fr is None else fr
+        if fr.get("phase") != "sweep":
+            return []
+        out = []
+        for case in list(fr.get("run_cases") or []) + list(fr.get("run_neighbors") or []):
+            entry = (fr.get("cases") or {}).get(case) or {}
+            if entry.get("build") == fr.get("tip") and entry.get("verdict") in ("passed", "failed"):
+                continue
+            if any(s.get("round") == fr.get("round") for s in (fr.get("stalls") or {}).get(case, [])):
+                continue
+            out.append(case)
+        return out
+
+    def final_failed(self, case: str, note: str) -> str:
+        """A final-pass failure. During a sweep it is HELD (no lease change) until the sweep ends; otherwise it goes
+        straight back to repair. Attempts are never reset; converge/hands-on cases never become failing."""
+        fr = self.final()
+        if fr.get("phase") == "sweep":
+            held = rj(self.held_file, {})
+            held[case] = {"note": note, "ts": now(), "tip": fr.get("tip")}
+            wj(self.held_file, held)
+            return "held"
+        return self._requeue_final(case, note)
+
+    def _requeue_final(self, case: str, note: str) -> str:
+        lease = self.lease(case)
+        lease["final_pass"] = True
+        reproduces = lease.pop("no_change_routed", None) or lease.get("triage")
+        lease.pop("triage", None)
+        attempts = int(lease.get("attempts") or 0)
+        if attempts >= self.attempt_cap(lease):
+            lease["state"] = "failing"
+            self.set_recheck(case, state="failed-after-repair", note=note)
+        else:
+            lease.update(state="new", last_note=note)
+            self.set_recheck(case, state="requeued", note=note)
+        self.save_lease(case, lease)
+        hand = self.handoff(case)
+        hand["note"] = note + (" THE FAILURE REPRODUCES ON THE TIP: a product change is required." if reproduces else "")
+        wj(self.handoffs / f"{case}.json", hand)
+        return lease["state"]
+
+    def end_sweep(self) -> dict:
+        """Every sweep check has a verdict or a skip: release ALL held failures at once (writers fix them in parallel)."""
+        fr = self.final()
+        held = rj(self.held_file, {})
+        wj(self.held_file, {})
+        fr.update(phase="fix", fix_started_ts=now())
+        ids = list(fr.get("run_cases") or []) + list(fr.get("run_neighbors") or [])
+        fr.setdefault("rounds", []).append({"round": fr.get("round"), "tip": fr.get("tip"), "checks": len(ids),
+                                            "released": len(held), "ended": now()})
+        wj(self.final_file, fr)
+        for case, entry in sorted(held.items()):
+            self._requeue_final(case, entry["note"])
+        return fr
+
+    def fix_wait(self) -> str | None:
+        """Why the fix phase cannot hand over to the next sweep yet (None = it can)."""
+        hold = rj(self.sweep_hold, {})
+        if float(hold.get("until") or 0) > now():
+            return f"sweep hold: {hold.get('why') or 'waiting'}"
+        if rj(self.held_file, {}):
+            return "held sweep failures not released yet"
+        busy = [c for c, l in self.all_leases().items() if l.get("state") in ACTIVE and not l.get("owner_hands_on")]
+        if busy:
+            return f"repairs in flight: {', '.join(busy[:6])}"
+        if any(self.candidates.glob("*.json")):
+            return "candidates at the gate"
+        return None
+
+    def rounds_advance(self, tip: str, touched_units: dict | None = None, original_verdicts: dict | None = None) -> dict:
+        """sweep -> (all checks accounted) -> fix -> (drained) -> next sweep over open cases only -> ... -> done."""
+        fr = self.final()
+        if fr.get("mode") != "rounds" or fr.get("phase") == "done":
+            return fr
+        if fr.get("phase") == "sweep" and not self.sweep_left(fr):
+            fr = self.end_sweep()
+        if fr.get("phase") == "fix" and self.fix_wait() is None:
+            fr = self.start_sweep(tip, touched_units or {}, original_verdicts or {})
+        return fr
+
+    # ---- completion ---------------------------------------------------------------------------------
+    def completion_blockers(self) -> list[str]:
+        """Why the run may NOT close. Empty = every tracked case is passed (on some build), closed (could not reproduce)
+        or an owner question, the final pass is done, and nothing is live, at the gate, held or awaiting a recheck."""
+        fr, st, leases, held = self.final(), self.recheck(), self.all_leases(), rj(self.held_file, {})
+        out = []
+        if fr.get("phase") != "done":
+            out.append(f"final pass phase is {fr.get('phase')}")
+        live = sorted(c for c, l in leases.items() if l.get("state") in ACTIVE)
+        if live:
+            out.append(f"live leases: {', '.join(live[:8])}")
+        cands = sorted(p.stem for p in self.candidates.glob("*.json"))
+        if cands:
+            out.append(f"candidates at the gate: {', '.join(cands[:8])}")
+        if held:
+            out.append(f"held final-pass failures: {', '.join(sorted(held)[:8])}")
+        if any(v.get("state") in ("landed", "rechecking") for v in st["cases"].values()):
+            out.append("landed repairs await a browser recheck")
+        for case in rj(self.tracked, {}).get("cases") or []:
+            status = self.case_status(case, fr, st["cases"].get(case, {}), leases.get(case, {}), held)
+            root = case.split("--s")[0]
+            if status not in SETTLED_OK and root != case and st["cases"].get(case, {}).get("state") == "covered-by-parent":
+                status = self.case_status(root, fr, st["cases"].get(root, {}), leases.get(root, {}), held)
+            if status not in SETTLED_OK:
+                out.append(f"{case} is {status}")
+        return out
+
+    def complete_check(self, stop_hook=None) -> bool:
+        """Write run-complete.json and stop the repair timer ONLY when completion_blockers() is empty."""
+        blockers = self.completion_blockers()
+        wj(self.blockers_file, {"ts": now(), "blockers": blockers})
+        if blockers:
+            return False
+        wj(self.complete_file, {"ts": now(), "run": self.cfg["run"]})
+        (self.sh / "FINAL-SUMMARY.md").write_text(self.final_summary_md())
+        if stop_hook:
+            stop_hook()
+        return True
+
+    # ---- owner-facing reporting -------------------------------------------------------------------
+    def counts(self) -> dict:
+        fr, st, leases, held = self.final(), self.recheck(), self.all_leases(), rj(self.held_file, {})
+        out: dict[str, int] = {}
+        for case in sorted(set(leases) | set(st["cases"])):
+            status = self.case_status(case, fr, st["cases"].get(case, {}), leases.get(case, {}), held)
+            out[status] = out.get(status, 0) + 1
+        return out
+
+    def status_lines(self) -> list[str]:
+        fr, c = self.final(), self.counts()
+        lines = ["cases: " + ", ".join(f"{k} {v}" for k, v in sorted(c.items()))]
+        if fr.get("mode") == "rounds":
+            left = len(self.sweep_left(fr))
+            total = len(fr.get("run_cases") or []) + len(fr.get("run_neighbors") or [])
+            lines.append(f"FINAL PASS round {fr.get('round')}: {fr.get('phase')} phase, {total - left} of {total} checks done this sweep, "
+                         f"passes carried {len(fr.get('passed') or {})}, held {len(rj(self.held_file, {}))}")
+        owner = [r for r in rows(self.owner_list)]
+        if owner:
+            lines.append(f"OWNER LIST: {len(owner)} question(s); newest: {owner[-1]['case']}: {str(owner[-1].get('question'))[:160]}")
+        blockers = rj(self.blockers_file, {}).get("blockers")
+        if blockers:
+            lines.append(f"completion blocked by: {'; '.join(blockers[:4])}")
+        if self.complete_file.exists():
+            lines.append("RUN COMPLETE (run-complete.json)")
+        return lines
+
+    def final_summary_md(self) -> str:
+        fr, st, leases, held = self.final(), self.recheck(), self.all_leases(), rj(self.held_file, {})
+        groups: dict[str, list[str]] = {}
+        for case in sorted(set(leases) | set(st["cases"]) | set(fr.get("passed") or {})):
+            groups.setdefault(self.case_status(case, fr, st["cases"].get(case, {}), leases.get(case, {}), held), []).append(case)
+        title = {"passed": "Passed (build it last passed on)", "closed": "Closed: could not reproduce (counted as passed)",
+                 "needs-design": "Owner questions", "failing": "Still failing after their attempts",
+                 "unverifiable": "Unverifiable (no verdict in two sweeps)"}
+        out = [f"# {self.cfg['run']}: final summary", "", "## Final pass in rounds", ""]
+        for r in fr.get("rounds") or []:
+            out.append(f"- round {r.get('round')} on {str(r.get('tip'))[:12]}: {r.get('checks')} checks, released {r.get('released')} failures")
+        questions = {r["case"]: r.get("question") for r in rows(self.owner_list)}
+        for key in ("passed", "closed", "needs-design", "failing", "unverifiable"):
+            cases = groups.get(key) or []
+            out += ["", f"## {title[key]} ({len(cases)})", ""]
+            for case in cases:
+                extra = (fr.get("passed") or {}).get(case, {}).get("build") if key == "passed" else questions.get(case) if key == "needs-design" else None
+                out.append(f"- {case}" + (f": {str(extra)[:300]}" if extra else ""))
+        other = {k: v for k, v in groups.items() if k not in title}
+        if other:
+            out += ["", "## Not settled (should be empty at completion)", ""] + [f"- {k}: {', '.join(v)}" for k, v in sorted(other.items())]
+        out += ["", "## How to review", "", "Every decision is a line in shared/decisions.jsonl; every pipeline change is an ops-notes line with its undo."]
+        return "\n".join(out) + "\n"
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--root", default=os.environ.get("AUDIT_RUNNER_ROOT", str(Path(__file__).resolve().parent.parent)))
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
+    sub.add_parser("blockers")
+    sub.add_parser("complete-check")
+    rel = sub.add_parser("release-hands-on")
+    rel.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    p = Pipeline(args.root)
+    if args.cmd == "status":
+        print("\n".join(p.status_lines()))
+    elif args.cmd == "blockers":
+        print(json.dumps(p.completion_blockers(), indent=1))
+    elif args.cmd == "complete-check":
+        print("complete" if p.complete_check() else "blocked: " + "; ".join(p.completion_blockers()))
+    else:
+        print(json.dumps(p.release_stale_hands_on(dry=args.dry_run), indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

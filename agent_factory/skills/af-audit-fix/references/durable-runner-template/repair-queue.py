@@ -26,6 +26,9 @@ SKIP_SENSITIVE = re.compile(r"(^|/)(auth|authorization|security|permissions|acce
 MAX_ATTEMPTS = 3
 TARGET = "consolidation"   # the branch land.sh fast-forwards into
 MAX_OPEN_LANES = 3        # never hold more repair worktrees than this at once
+OWNER_RULES = ROOT / "owner-rules.md"   # owner decisions, pasted into every repair prompt (see owner-rules.example.md)
+# TODO(generalize): WORKSPACE, REVIEW, OPS, SAFE_SOURCE, TARGET and the prompt's product name are the MVPVU macOS
+# example. The Linux/WSL pipeline (pipeline_core.py, prompts/worker-rules.md) is the generalized path.
 
 
 def git(directory, *args):
@@ -112,6 +115,10 @@ Consolidation base is {base}. Only this new repair lane is writable for source.
 Handle only ordinary application defects. For security, authorization behavior, a migration, external providers, data or unknown product intent, write an exact blocked reason in {turn_dir}/handoff.md and stop.
 Inspect saved uncommitted changes before writing and preserve prior work. Check the latest consolidation source to see if this already landed. Preserve the latest owner requirements and related caller behavior. A confirmed historical URL that the owner replaced is superseded; report that rather than restoring retired UI. Add or update a focused test when it catches this defect. Do not touch review data, deployments, refs, commits, or other lanes.
 Report exact files, targeted verification, and the observable focused recheck to run after the coordinator lands.
+VERIFY FIRST: before ending, run this case's own recheck steps in a real browser against your patched lane and save the
+evidence under {turn_dir}; a change without that passing evidence is not ready for review. If you cannot reproduce the
+failure, change nothing and say so: could not reproduce counts as passed.
+Owner rules (binding; behavior they grant is correct): {OWNER_RULES.read_text() if OWNER_RULES.exists() else "none recorded"}
 Write {turn_dir}/handoff.md before ending. No ungrounded success claim.
 """
         runner.model_turn(turn_dir, prompt, cwd=lane, extra_write=[lane], seconds=450, lease=lease)

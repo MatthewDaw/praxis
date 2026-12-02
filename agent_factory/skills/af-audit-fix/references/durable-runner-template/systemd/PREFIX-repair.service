@@ -1,0 +1,10 @@
+[Unit]
+Description=@PREFIX@ repair wake (dispatch writers, kick the gate and rechecks; one bounded pass)
+
+[Service]
+Type=oneshot
+Environment=AUDIT_RUNNER_ROOT=@ROOT@ AUDIT_UNIT_PREFIX=@PREFIX@
+ExecStart=@REPAIR_CMD@
+MemoryMax=400M
+Nice=5
+TimeoutStartSec=1800

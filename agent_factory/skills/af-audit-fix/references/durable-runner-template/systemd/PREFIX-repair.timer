@@ -1,0 +1,10 @@
+[Unit]
+Description=@PREFIX@ repair wake timer
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

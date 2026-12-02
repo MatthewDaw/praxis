@@ -1,0 +1,15 @@
+[Unit]
+Description=@PREFIX@ overseer (one bounded headless agent turn: check progress, fix stalls, report)
+
+[Service]
+Type=oneshot
+WorkingDirectory=@ROOT@
+# The model credential lives in an env file the overseer cannot read back (InaccessiblePaths applies to its children).
+EnvironmentFile=@MODEL_ENV_FILE@
+Environment=AUDIT_RUNNER_ROOT=@ROOT@ AUDIT_UNIT_PREFIX=@PREFIX@
+ExecStart=/usr/bin/bash @ROOT@/bin/overseer.sh
+TimeoutStartSec=45min
+MemoryMax=3G
+MemorySwapMax=0
+NoNewPrivileges=yes
+InaccessiblePaths=-@MODEL_ENV_FILE@ -%h/.ssh
