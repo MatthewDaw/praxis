@@ -28,5 +28,8 @@
   "check_mem_mb": 3000,
   "slot_yield_s": 45,
   "shared_package_re": "^packages/",
-  "migrations": {"path_re": "/migrations/", "sql_re": "/migrations/\\d{4}_[\\w-]+\\.sql$", "test_re": "migrat|schema"}
+  "migrations": {"path_re": "/migrations/", "sql_re": "/migrations/\\d{4}_[\\w-]+\\.sql$", "test_re": "migrat|schema"},
+  "spelling": {"stored_files_re": "(^|/)drizzle/.*\\.sql$|(^|/)src/db/",
+               "enum_re": "\\$type<|pgEnum\\(|z\\.enum\\(|\\benum\\s+\\w+|\\btype\\s+\\w+\\s*=",
+               "grep_paths": ["apps", "packages"]}
 }

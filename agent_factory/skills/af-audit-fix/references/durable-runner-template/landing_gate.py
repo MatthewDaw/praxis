@@ -77,6 +77,21 @@ GATE_DEFAULTS = {
     "migrations": {"path_re": "", "sql_re": "", "test_re": r"migrat|schema"},
     "limit_re": r"usage limit|hit your limit|limit reached|rate.?limit|too many requests|\b429\b|\b529\b|quota",
     "loop_s": 6000,
+    # American spelling (row 117): British words are rejected in added lines EXCEPT an exact quoted literal the landing
+    # tip already stores (a quoted literal in a stored_files_re file, or a member of an existing enum/type union) and an
+    # identifier that already exists on the tip. Set british_re to "" to switch the rule off.
+    "spelling": {
+        "british_re": r"\b(colour|behaviour|favour|honour|labour|neighbour|centre|metre|litre|theatre|defence|licence|catalogue|"
+                      r"programme|grey|analyse|organis\w+|realis\w+|recognis\w+|customis\w+|normalis\w+|initialis\w+|"
+                      r"minimis\w+|prioritis\w+|summaris\w+|authoris\w+|visualis\w+|cancelled|cancelling|travell\w+|"
+                      r"modell\w+|enrol)\b",
+        "stems": "colour|behaviour|favour|honour|labour|neighbour|centre|metre|litre|theatre|defence|licence|catalogue|"
+                 "programme|grey|analys|organis|realis|recognis|customis|normalis|initialis|minimis|prioritis|summaris|"
+                 "authoris|visualis|cancell|travell|modell|enrol",
+        "stored_files_re": r"(^|/)(migrations?|drizzle)/.*\.sql$|(^|/)src/db/|(^|/)schema\.(prisma|ts|sql)$",
+        "enum_re": r"\$type<|pgEnum\(|z\.enum\(|\benum\s+\w+|\btype\s+\w+\s*=",
+        "grep_paths": [],                   # pathspecs to search on the tip ([] = the whole repo)
+    },
 }
 ASSERT = re.compile(r"\b(expect|assert\w*|should|toBe\w*|toEqual|toHaveBeen\w*|toThrow\w*|toMatch\w*|toContain|toHave\w*)\b")
 TITLE = re.compile(r"\b(?:it|test)\(\s*[\"'`]([^\"'`]+)|\bdef (test_\w+)")
@@ -86,6 +101,105 @@ SQL_DESTRUCTIVE = [(re.compile(p, re.I), why) for p, why in [
     (r"\bDELETE\b", "DELETE (removes existing data)"), (r"\bUPDATE\b", "UPDATE (rewrites existing data)"),
     (r"\bTRUNCATE\b", "TRUNCATE")]]
 GATE_TRAILER = "Gate: landing_gate"
+IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+SPELL_HOW = ("British is OK only as the exact quoted literal of a value the landing tip stores (status === \"cancelled\") or "
+             "in an existing identifier (cancelledAt); display text, test titles, comments and new identifiers must be American.")
+
+
+# ---- American spelling with stored values (incident-ledger row 117) ------------------------------------------------------
+# A rule that rejected every "cancelled" made a case loop for hours: the database stores 'cancelled', so a test or handler
+# that compares against the stored value cannot spell it any other way. The owner rule is American spelling in replies, code
+# and UI, with stored values mapped for display; the allow-list comes from the landing tip, never from the candidate.
+def brit_word(token: str, rx: re.Pattern) -> str | None:
+    """The British word in a bare word or in one part of a camelCase / snake_case identifier, or None."""
+    m = rx.search(" ".join(re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+", token)))
+    return m.group(0) if m else None
+
+
+def american(word: str) -> str:
+    lw = word.lower()
+    if lw == "enrol":
+        return "enroll"
+    for a, b in (("cancell", "cancel"), ("travell", "travel"), ("modell", "model"), ("catalogue", "catalog"),
+                 ("programme", "program"), ("defence", "defense"), ("licence", "license"), ("grey", "gray"),
+                 ("analyse", "analyze"), ("centre", "center"), ("metre", "meter"), ("litre", "liter"), ("theatre", "theater")):
+        if a in lw:
+            return lw.replace(a, b, 1)
+    if lw.endswith("our"):
+        return lw[:-3] + "or"
+    return re.sub(r"^(organ|real|recogn|custom|normal|initial|minim|priorit|summar|author|visual)is", r"\1iz", lw)
+
+
+def spelling_allow_from_grep(out: str, tip: str, cfg: dict) -> dict:
+    """Parse `git grep -i -E <stems> <tip>` into {"values": stored literals, "idents": existing compound identifiers}."""
+    rx, stored, enum = re.compile(cfg["british_re"], re.I), re.compile(cfg["stored_files_re"]), re.compile(cfg["enum_re"])
+    values, idents = set(), set()
+    for line in out.splitlines():
+        line = line[len(tip) + 1:] if line.startswith(tip + ":") else line
+        path, _, text = line.partition(":")
+        lit = r"(')([a-z0-9_.:/-]+)'" if path.endswith(".sql") else r"(['\"`])([a-z0-9_.:/-]+)\1"   # SQL "x" is a column
+        for m in re.finditer(lit, text):
+            if brit_word(m.group(2), rx) and (stored.search(path) or enum.search(text) or re.search(r"\|\s*$", text[:m.start()])
+                                              or re.match(r"\s*\|", text[m.end():])):
+                values.add(m.group(2))
+        for t in IDENT.findall(text):
+            w = brit_word(t, rx)
+            if w and t.lower() != w.lower():
+                idents.add(t)
+    return {"values": values, "idents": idents}
+
+
+def split_line(path: str, body: str) -> tuple[str, list[str], str]:
+    """(code with literals blanked, [literal contents], comment) of one added line: a small lexer over quotes and comments."""
+    sql = path.endswith(".sql")
+    starts = ("--", "/*") if sql else ("#",) if path.endswith((".py", ".sh", ".yml", ".yaml", ".toml")) else ("//", "/*")
+    if not sql and re.match(r"\s*\*", body):
+        return "", [], body
+    code, lits, i, n = [], [], 0, len(body)
+    while i < n:
+        c = body[i]
+        if c in "'\"`":
+            j = i + 1
+            while j < n and body[j] != c:
+                j += 2 if body[j] == "\\" else 1
+            lits.append(body[i + 1:min(j, n)])
+            code.append(" ")
+            i = j + 1
+            continue
+        if any(body.startswith(s, i) for s in starts):
+            return "".join(code), lits, body[i:]
+        code.append(c)
+        i += 1
+    return "".join(code), lits, ""
+
+
+def spelling_reasons(path: str, body: str, allow: dict, rx: re.Pattern) -> list[str]:
+    """Rejection reasons for the British spellings in one added line; each names the word, where it is, the American
+    form and how to comply, so a writer can fix it in one try."""
+    values, idents = allow.get("values", set()), allow.get("idents", set())
+    code, lits, comment = split_line(path, body)
+    jsx = path.endswith((".tsx", ".jsx"))
+    out = []
+
+    def scan(text: str, where: str) -> None:
+        for t in IDENT.findall(text):
+            w = brit_word(t, rx)
+            if not w or t in idents:
+                continue
+            bare = t.lower() == w.lower()
+            kind = ("a comment" if where == "comment" else
+                    "UI copy or a non-stored string"
+                    if where == "string" and bare else
+                    "JSX text or a new identifier" if where == "code" and jsx and bare else "a new identifier")
+            a = american(w)
+            fix = t.replace(w, a[:1].upper() + a[1:] if w[:1].isupper() else a, 1)
+            out.append(f"spelling: '{w}' in {kind} -> write '{fix}'. {SPELL_HOW} Line: {path}: {body.strip()[:80]}")
+    for s in lits:
+        if s not in values:
+            scan(re.sub(r"(['\"])([^'\"]*)\1", lambda x: " " if x.group(2) in values else x.group(0), s), "string")
+    scan(code, "code")
+    scan(comment, "comment")
+    return out
 
 
 class Infra(Exception):
@@ -223,6 +337,26 @@ class Gate:
                         f"--grep=Audit-Case: {case}").stdout.strip()
 
     # ---- 1. static --------------------------------------------------------------------------------
+    def spelling_allow(self) -> dict:
+        """Stored British values and existing British-spelled identifiers on the landing tip (cached per tip)."""
+        cfg, tip = self.cfg["spelling"], self.rev(self.cfg["landing_branch"])
+        if not tip:
+            return {"values": set(), "idents": set()}
+        if getattr(self, "_spell_tip", None) != tip:
+            r = self.git("grep", "-I", "-i", "-E", cfg["stems"], tip, "--", *(cfg.get("grep_paths") or []))
+            self._spell_tip = tip
+            self._spell_allow = spelling_allow_from_grep(r.stdout if r.returncode in (0, 1) else "", tip, cfg)
+        return self._spell_allow
+
+    def spelling(self, lines) -> list[str]:
+        cfg = self.cfg["spelling"]
+        if not cfg.get("british_re"):
+            return []
+        rx, pre = re.compile(cfg["british_re"], re.I), re.compile(cfg["stems"], re.I)
+        hits = [(f, t) for f, sign, t, _ in lines if sign == "+" and pre.search(t)]
+        allow = self.spelling_allow() if hits else {}
+        return [r for f, t in hits for r in spelling_reasons(f, t, allow, rx)]
+
     def static_reasons(self, case: str, cand: dict, hand: dict, sha: str, facts: dict) -> list[str]:
         files = self.commit_files(sha)
         paths = [f for _, f in files]
@@ -242,6 +376,7 @@ class Gate:
                     reasons.append(f"test weakening: assertion line removed in {f}: {text.strip()[:90]}")
         if any(st == "D" and self.is_test(f) for st, f in files):
             reasons.append("test weakening: a test file was deleted")
+        reasons += self.spelling(lines)
         facts["added_test_titles"] = [m.group(1) or m.group(2) for f, s, t, _ in lines if s == "+" and self.is_test(f)
                                       for m in [TITLE.search(t)] if m]
         declared = set(cand.get("changed_files") or cand.get("files") or [])

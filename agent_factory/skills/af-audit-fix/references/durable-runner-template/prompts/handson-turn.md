@@ -17,6 +17,9 @@ something different.
 5. Replay the recheck again on your patched build and record it in result.json "recheck_evidence" (steps copied
    verbatim, the full expected text, passed, evidence files, load_times_s for timing clauses), run the precheck, and
    hand back through the normal landing gate.
+   Spelling: American in every added line, except a value the database already stores (e.g. status "cancelled"),
+   used only as that exact quoted literal, and identifiers that already exist (cancelledAt). Display text, test
+   titles, comments and new identifiers stay American ("Canceled", isCanceled).
 6. If the step-2 replay already PASSES on this build (the defect is fixed on the tip), make no product change: set
    "reproduced_before": false and put the replay (each step and what you observed) in the summary; the case then goes
    to a browser recheck on the tip.

@@ -116,6 +116,79 @@ def sc_gate_static_rules(e):
     check(not fp.calls("test"), "static rejections cost no test run")
 
 
+SPELL_BASE = {"apps/api/src/migrations/0001_jobs.sql":
+              "CREATE TABLE jobs (status text CHECK (status IN ('queued', 'cancelled')), cancelled_at timestamptz);\n",
+              "apps/api/src/jobs.js": "export const isLive = (job) => job.cancelledAt == null\n"}
+SPELL_HOW_BITS = ("exact quoted literal", "display text", "must be American")
+
+
+def spell_project(e):
+    """A fake project whose landing tip stores the British value 'cancelled' (a migration) and has cancelledAt."""
+    fp = e.fake()
+    fp.write(SPELL_BASE)
+    fp.git("add", "-A")
+    fp.git("commit", "-q", "-m", "jobs schema")
+    base = fp.git("rev-parse", "HEAD")
+    for branch in ("audit-fix-landing", "audit-fix-work"):
+        fp.git("update-ref", f"refs/heads/{branch}", base)
+    return fp, base
+
+
+def spelling_reasons(e, fp, case):
+    return [r for r in decisions(e, fp.root, case)[-1]["reasons"] if r.startswith("spelling")]
+
+
+def sc_gate_spelling_stored_literal_allowed(e):
+    """Row 117: a British value the landing tip already stores ('cancelled' in a migration), used as that exact literal
+    in product code and a test, and an identifier that already exists (cancelledAt), pass the spelling rule and land."""
+    fp, _ = spell_project(e)
+    lg, g = gate(e, fp)
+    allow = g.spelling_allow()
+    check(allow["values"] == {"cancelled"} and "cancelledAt" in allow["idents"], f"allow-list from the tip: {allow}")
+    ok = {"apps/api/src/route.js": "export const route = 'v2'\nexport const stopped = (job) => job.status === 'cancelled' && job.cancelledAt\n",
+          "apps/api/src/route.test.js": API_FIX["apps/api/src/route.test.js"] + 'test("stored status", "src/route.js", "\'cancelled\'")\n'}
+    fp.candidate(e.core, "SP1", ok)
+    out = g.land_one("SP1")
+    row = decisions(e, fp.root, "SP1")[-1]
+    check(out == "landed" and not spelling_reasons(e, fp, "SP1"), f"stored literal refused: {out} {row.get('reasons')}")
+
+
+def sc_gate_spelling_ui_copy_rejected_with_help(e):
+    """Row 117: "Cancelled" in JSX text or UI copy is rejected; the reason names the word, the American form and how to
+    comply. The allow-list is the landing tip's, so the candidate cannot allow-list its own copy."""
+    fp, base = spell_project(e)
+    _, g = gate(e, fp)
+    ui = {"apps/web/src/team.js": FIX["apps/web/src/team.js"] + "export const label = 'Cancelled'\n",
+          "apps/web/src/Badge.jsx": "export const Badge = () => <span>Cancelled</span>\n",
+          "apps/web/src/team.test.js": FIX["apps/web/src/team.test.js"]}
+    fp.candidate(e.core, "SP2", ui)
+    check(g.land_one("SP2") == "rejected", "UI copy with British spelling landed")
+    bad = spelling_reasons(e, fp, "SP2")
+    check(len(bad) == 2 and any("JSX text" in r for r in bad) and any("UI copy" in r for r in bad), f"reasons: {bad}")
+    check(all(len(r.split(" Line: ")[0]) <= 300 for r in bad), "the how-to-comply part must survive the 300/400-char caps")
+    check(all("'Cancelled'" in r and "'Canceled'" in r and all(x in r for x in SPELL_HOW_BITS) for r in bad), f"message: {bad}")
+    fp.git("update-ref", "refs/heads/audit-fix-work", base)
+    own = {**FIX, "apps/api/src/migrations/0002_more.sql": "ALTER TABLE jobs ADD COLUMN reason text DEFAULT 'cancelling';\n",
+           "apps/api/src/migrations/migration.test.js": 'test("migrates", "src/route.js", "route")\n'}
+    fp.candidate(e.core, "SP3", own, needs_migration=True)
+    g.land_one("SP3")
+    check(any("'cancelling'" in r for r in spelling_reasons(e, fp, "SP3")), "a candidate's own migration allow-listed its value")
+    check(not fp.calls("test"), "spelling rejections cost no test run")
+
+
+def sc_gate_spelling_new_identifier_rejected(e):
+    """Row 117: a new identifier isCancelled is rejected (naming isCanceled) even on a line whose stored literal passes."""
+    fp, _ = spell_project(e)
+    _, g = gate(e, fp)
+    ident = {"apps/api/src/route.js": "export const route = 'v2'\nexport const isCancelled = (job) => job.status === 'cancelled'\n",
+             "apps/api/src/route.test.js": API_FIX["apps/api/src/route.test.js"]}
+    fp.candidate(e.core, "SP4", ident)
+    check(g.land_one("SP4") == "rejected", "a new British identifier landed")
+    bad = spelling_reasons(e, fp, "SP4")
+    check(len(bad) == 1 and "new identifier" in bad[0] and "'isCanceled'" in bad[0], f"reasons: {bad}")
+    check(all(x in bad[0] for x in SPELL_HOW_BITS), f"message lacks how to comply: {bad[0]}")
+
+
 def sc_gate_infra_parked_not_charged(e):
     """Rows 75, 86: rc 137 and a runner exit without a report are infrastructure: parked with backoff, never charged."""
     fp = e.fake()
@@ -540,6 +613,7 @@ def sc_install_units_and_deploy_kit(e):
 
 
 SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_proof_and_flake, sc_gate_static_rules,
+             sc_gate_spelling_stored_literal_allowed, sc_gate_spelling_ui_copy_rejected_with_help, sc_gate_spelling_new_identifier_rejected,
              sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
              sc_gate_no_change_routes, sc_gate_two_slots, sc_gate_stop_between_cases, sc_gate_conflict_and_foreign_landings,
              sc_recheck_normal_hold_release_and_neighbors, sc_recheck_rounds_runner, sc_recheck_broken_stack_is_infra,

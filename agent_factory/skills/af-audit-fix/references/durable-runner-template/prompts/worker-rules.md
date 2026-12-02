@@ -29,7 +29,14 @@ OWNER RULES (binding; behavior they grant is correct, an expectation that contra
    package manifests, lockfiles, configs, CI); no test weakening (.skip/.only/.todo, ts-ignore, eslint-disable,
    toBeTruthy/toBeDefined/expect(true), removing or loosening an existing assertion unless the owner rules name that
    exact line); typecheck of every package you touched; the boot check of the runtime (code must load the way the
-   stacks run it, not only under tsc); no new explanatory UI copy unless the owner rules allow it.
+   stacks run it, not only under tsc); no new explanatory UI copy unless the owner rules allow it; American spelling
+   in every added line (color, gray, canceled, organize...), with ONE exception: a value the database already stores
+   with British spelling (e.g. status 'cancelled') may appear as that exact quoted literal where code or a test compares
+   against or writes it (`status === "cancelled"`), and an identifier that already exists on the landing tip
+   (cancelledAt, cancelled_at) may be used. The gate reads those values from the landing tip's schema/migrations and
+   existing enum/type unions, never from your change. Display text, JSX text, test titles, comments and NEW
+   identifiers stay American: map the stored value for display ("cancelled" -> "Canceled"), name a new flag
+   isCanceled, title a test "shows canceled jobs". A spelling rejection names the word and the American form.
 5. Test the reported surface (route handler through HTTP, or the rendered screen with user actions), assert every
    detail the evidence names, cover every evidence item or split it off ("covers" / "split_off" in result.json).
 6. Run only scoped checks: the tests you added, `related` tests of the files you changed, and typecheck of the
