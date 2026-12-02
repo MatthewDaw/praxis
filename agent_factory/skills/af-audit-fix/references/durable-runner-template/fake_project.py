@@ -199,7 +199,7 @@ class FakeProject:
                "checker_cmd": [sys.executable, str(self.stub / "stubcheck_cases.py")], "tip_cmd": [],
                "units_file": "units.json", "original_verdicts_file": "original-verdicts.json",
                "batch": {"min": 3, "max": 20, "wait_s": 900}, "poll_s": 0.1, "mem_floor_mb": 0, **extra}
-        self.pipeline_cfg.update(stall_skip_s=3, window={"min": 2, "max": 20})
+        self.pipeline_cfg.update(stall_skip_s=20, window={"min": 2, "max": 20})
         (self.root / "recheck.json").write_text(json.dumps(cfg))
         (self.root / "pipeline.json").write_text(json.dumps(self.pipeline_cfg))
         return cfg

@@ -300,7 +300,8 @@ def sc_recheck_rounds_runner(e):
         fp.plan_checks({"O1": "passed", "O2": "failed", "O3": "stall"})
         out = r.tick()
         fr = p.final()
-        check(fr["round"] == 1 and fr["phase"] == "fix", f"sweep 1 ends in the fix phase: {out}")
+        check(fr["round"] == 1 and fr["phase"] == "fix", f"sweep 1 ends in the fix phase: {out} {fr.get('stalls')} "
+              f"{(fp.root / 'shared/recheck.log').read_text()[-800:]}")
         check({c["lane"] for c in fp.checked()} == {"1", "2"}, "the sweep used both lanes")
         check(p.lease("O2")["state"] == "new" and p.lease("O2")["final_pass"], "held failure released into repair")
         check("O3" in fr["stalls"] and "O3" not in fr.get("unverifiable", {}), "first stall: rerun next sweep")
@@ -312,7 +313,10 @@ def sc_recheck_rounds_runner(e):
         fp.plan_checks({"O2": "passed", "O3": "passed", "N1": "failed"})
         r.tick()
         checked = sorted(c["case"] for c in fp.checked())
-        check(checked == ["N1", "O2", "O3"], f"sweep 2: open cases + the touched unit's neighbor only, O1 carried: {checked}")
+        check(checked == ["N1", "O2", "O3"], f"sweep 2: open cases + the touched unit's neighbor only, O1 carried: {checked} "
+              f"{p.final().get('stalls')} " + " | ".join((fp.root / f"lanes/{n}/logs/lane-stack.log").read_text()[-600:]
+                                                         for n in (1, 2) if (fp.root / f"lanes/{n}/logs/lane-stack.log").exists())
+              + " | " + (fp.root / "shared/recheck.log").read_text()[-900:])
         fr = p.final()
         check(fr["passed"]["O1"]["round"] == 1 and fr["passed"]["O2"]["round"] == 2, "passes carried across builds")
         check(p.lease("N1").get("regression") and "SUSPECTED REGRESSION" in p.handoff("N1")["note"], "regressed neighbor queued")

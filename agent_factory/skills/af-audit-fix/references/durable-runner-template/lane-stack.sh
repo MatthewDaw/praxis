@@ -31,9 +31,20 @@ log() { echo "$(date +%Y-%m-%dT%H:%M:%S%z) lane $LANE: $*" | tee -a "$LANE_DIR/l
 stack_checkout() {
   local wt=$LANE_DIR/target
   if [ -d "$wt" ] && [ "$(git -C "$wt" rev-parse HEAD 2>/dev/null)" = "$TIP" ]; then return 0; fi
-  [ -d "$wt" ] && { git -C "$STACK_REPO" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"; }
-  git -C "$STACK_REPO" worktree prune
-  git -C "$STACK_REPO" worktree add -q --detach "$wt" "$TIP"
+  if [ -d "$wt" ]; then git -C "$STACK_REPO" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt" || true; fi
+  git -C "$STACK_REPO" worktree prune || true
+  git -C "$STACK_REPO" worktree add -q --detach "$wt" "$TIP" && [ "$(git -C "$wt" rev-parse HEAD)" = "$TIP" ]
+}
+# Lanes start in parallel; git worktree bookkeeping is not safe under concurrency. A mkdir lock (portable, no flock).
+CHECKOUT_LOCK=$ROOT/lanes/.checkout.lock
+repo_locked() {
+  local rc=0 i
+  for i in $(seq 1 600); do mkdir "$CHECKOUT_LOCK" 2>/dev/null && break; sleep 0.2; done
+  trap 'rmdir "$CHECKOUT_LOCK" 2>/dev/null || true' EXIT
+  "$@" || rc=$?
+  rmdir "$CHECKOUT_LOCK" 2>/dev/null || true
+  trap - EXIT
+  return $rc
 }
 stack_db_start() { :; }
 stack_provision() { :; }
@@ -72,7 +83,7 @@ case $CMD in
     [ -n "$TIP" ] || { log "start needs a TIP"; exit 2; }
     if healthy; then log "already serving ${TIP:0:12}"; exit 0; fi
     kill_pids; rm -f "$LANE_DIR/state/stack-ready"
-    stack_checkout
+    repo_locked stack_checkout || { log "checkout of ${TIP:0:12} failed"; exit 1; }
     stack_db_start
     stack_app_start
     echo "$TIP" > "$LANE_DIR/state/build"
