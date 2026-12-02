@@ -71,6 +71,12 @@ per-user service-lifetime setting; no global WSL configuration is changed.
 
 ## Deployed website audits
 
+Long audits with a repair loop run on the af-audit-fix durable runner (systemd units, watchdog wires, an hourly
+overseer, final pass in rounds); see `skills/af-audit-fix/references/durable-local-runner.md` and the incident
+ledger beside it. The ledger side (`agent_factory.af_audit_fix`) enforces the Phase 0 readiness gate
+(`init --require-readiness`, `record-readiness`), settlement by `resolve` (cannot_reproduce, owner_question under
+the convergence rule, reopen) and the completion guard (`advance` with `open_work: []`).
+
 `af-audit-fix` uses the same installer and resource scopes with `"mode": "audit"`
 in its static profile. Select `"backend": "codex"` or `"backend": "sonnet"`
 (Claude); the audit adapter does not override the selected CLI's model defaults.

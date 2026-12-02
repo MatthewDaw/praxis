@@ -22,6 +22,42 @@ from agent_factory.af_audit_queue import audit_queue
 
 CATEGORY = "audit-fix"
 TERMINAL = {"passed", "failed", "blocked"}
+# How a frozen failure may settle besides a passing re-audit. cannot_reproduce counts as passed (a repair
+# that cannot reproduce the failure on the current build closes it); owner_question ends the case as a
+# concrete question for the owner and is reachable only through the convergence rule (the same failure twice).
+RESOLUTIONS = {"cannot_reproduce", "owner_question"}
+READINESS_STATES = {"ready", "missing"}
+INIT_CHUNK = 100
+_NOT_A_FAILURE = re.compile(r"refunded|usage limit|infrastructure|routed to a browser recheck|not charged", re.I)
+
+
+def failure_signature(note: Any) -> str | None:
+    """Stable signature of why a repair attempt failed: digits, hashes and attempt counters masked.
+
+    None for a note that does not describe a failure (refunds, infrastructure, routing notes)."""
+    text = str(note or "").strip()
+    if not text or _NOT_A_FAILURE.search(text):
+        return None
+    text = re.sub(r"[0-9a-f]{7,40}|\d+", "#", text.lower())
+    return re.sub(r"\s+", " ", text)[:140].strip() or None
+
+
+def converged(failures: list) -> bool:
+    """The convergence rule: some failure signature occurs at least twice."""
+    sigs = [s for s in (failure_signature(f) for f in failures) if s]
+    return len(sigs) != len(set(sigs))
+
+
+def settlement(case: dict) -> str:
+    """passed | cannot_reproduce | owner_question | open for a frozen failure.
+
+    A pass carries across deployments: the latest recorded re-audit attempt decides, on whatever build it ran.
+    A failure recorded after a resolution clears that resolution (see _record_change)."""
+    resolution = case.get("resolution") or {}
+    if resolution.get("kind") in RESOLUTIONS:
+        return resolution["kind"]
+    attempts = case.get("reaudit_attempts") or ([case["reaudit"]] if case.get("reaudit") else [])
+    return "passed" if attempts and attempts[-1].get("status") == "passed" else "open"
 
 
 def require(condition: Any, message: str) -> None:
@@ -91,7 +127,7 @@ class Audit:
     def patch(self, fact: dict, data: dict) -> None:
         self.client.patch_meta(fact["id"], data, **self.scope)
 
-    def init(self, inventory: dict, target: str, build: str) -> dict:
+    def init(self, inventory: dict, target: str, build: str, require_readiness: bool = False) -> dict:
         parsed = urlsplit(target)
         require(parsed.scheme in {"http", "https"} and parsed.netloc and not parsed.username and not parsed.password,
                 "target must be an HTTP(S) URL without credentials")
@@ -102,14 +138,21 @@ class Audit:
         require(all(nonempty(x) for x in ids) and len(ids) == len(set(ids)), "unique nonempty case IDs required")
         self.client.ensure_space(self.project, name=self.project)
         run = self.create("run", {"phase": "audit", "target": target, "initial_build": build,
-                                  "inventory_hash": digest(inventory), "inventory_ids": ids, "case_ids": ids})
+                                  "inventory_hash": digest(inventory), "inventory_ids": ids, "case_ids": ids,
+                                  "readiness_required": bool(require_readiness)})
         meta = run["meta"]
         require(meta["inventory_hash"] == digest(inventory) and meta["target"] == target and meta["initial_build"] == build,
                 "run already exists with different inventory, target, or build")
-        # Retry after interrupted init creates only missing cases.
-        for case in scenarios:
-            self.create("case:" + case["id"], {"case_id": case["id"], "scenario": case,
-                                                "initial": {"status": "not_run"}})
+        # Retry after interrupted init creates only missing cases. One bulk write per chunk: POST /insights
+        # is rate limited (30/min), so a 1,700-case inventory registered one case at a time took about an hour.
+        existing = {f["meta"].get("audit_key") for f in self.facts()}
+        missing = [c for c in scenarios if "case:" + c["id"] not in existing]
+        for start in range(0, len(missing), INIT_CHUNK):
+            items = [{"insight": f"Audit {self.project}/{self.run}: case:{c['id']}", "category": CATEGORY,
+                      "meta": {"audit_run": self.run, "audit_key": "case:" + c["id"], "case_id": c["id"],
+                               "scenario": c, "initial": {"status": "not_run"}}}
+                     for c in missing[start:start + INIT_CHUNK]]
+            self.client._request("POST", "/insights/batch", body={"insights": items, "raw": True}, **self.scope)
         return self.status()
 
     def reconcile(self, inventory: dict, links: dict) -> dict:
@@ -132,6 +175,58 @@ class Audit:
         fields = ("parent_id", "behavior_id", "role", "sport", "viewport")
         return tuple(re.sub(r"\s+", " ", str(scenario.get("required_" + field,
                      scenario.get(field, ""))).strip()).casefold() for field in fields)
+
+    @staticmethod
+    def inventory_roles(scenarios: list[dict]) -> set[str]:
+        roles = set()
+        for scenario in scenarios:
+            for value in [scenario.get("required_role"), scenario.get("role"), *(scenario.get("roles") or [])]:
+                if nonempty(value):
+                    roles.add(value)
+        return roles
+
+    def record_readiness(self, readiness: dict) -> dict:
+        """Phase 0 gate: the harness and reusable fixtures exist before discovery records a verdict.
+
+        identities: role -> {"probe": "ok", "revision"} for every role the inventory names.
+        fixture_bundles: area -> {"status": ready|missing, "provisioner", "probe", "revision", "notes"};
+        a missing bundle names affected_case_ids and a reason and stays an explicit coverage gap.
+        stacks: disposable local stack origins, one per lane. smoke: [{role, route, status: passed}] with
+        at least one passed key-page visit per role."""
+        fact = self.one("run")
+        run = fact["meta"]
+        require(run["phase"] == "audit", "readiness is recorded before the initial audit freezes")
+        scenarios = [c["scenario"] for c in self._cases(run)]
+        identities = readiness.get("identities")
+        require(isinstance(identities, dict) and identities, "identities required: one probed identity per role")
+        missing_roles = sorted(self.inventory_roles(scenarios) - set(identities))
+        require(not missing_roles, "no seeded identity for roles: " + ", ".join(missing_roles))
+        require(all(isinstance(v, dict) and v.get("probe") == "ok" for v in identities.values()),
+                "every identity must pass its probe")
+        bundles = readiness.get("fixture_bundles")
+        require(isinstance(bundles, dict) and bundles, "fixture_bundles required: one owned bundle per feature area")
+        gaps = {}
+        for area, bundle in bundles.items():
+            require(isinstance(bundle, dict) and bundle.get("status") in READINESS_STATES, f"bundle {area}: status ready or missing")
+            if bundle["status"] == "ready":
+                require(all(nonempty(bundle.get(k)) for k in ("provisioner", "probe", "revision", "notes")),
+                        f"bundle {area}: idempotent provisioner, probe, revision and worker-readable notes required")
+            else:
+                require(nonempty(bundle.get("reason")) and isinstance(bundle.get("affected_case_ids"), list)
+                        and bundle["affected_case_ids"] and set(bundle["affected_case_ids"]) <= set(run["case_ids"]),
+                        f"missing bundle {area}: reason and affected_case_ids required")
+                gaps[area] = sorted(bundle["affected_case_ids"])
+        stacks = readiness.get("stacks")
+        require(isinstance(stacks, list) and stacks and all(nonempty(x) for x in stacks), "disposable stack origins required")
+        smoke = readiness.get("smoke")
+        require(isinstance(smoke, list) and smoke, "per-role key-page smoke required")
+        reached = {s.get("role") for s in smoke if isinstance(s, dict) and s.get("status") == "passed" and nonempty(s.get("route"))}
+        unreached = sorted(set(identities) - reached)
+        require(not unreached, "smoke did not reach a key page for roles: " + ", ".join(unreached))
+        require(redact_secrets(json.dumps(readiness)) == json.dumps(readiness), "redact credentials from readiness")
+        record = {**copy.deepcopy(readiness), "gaps": gaps, "recorded_at": datetime.now(timezone.utc).isoformat()}
+        self.patch(fact, {"readiness": record, "readiness_history": run.get("readiness_history", []) + [record]})
+        return {"ready": True, "gaps": gaps}
 
     def check(self, case_id: str) -> dict:
         """Call before browser execution; return prior evidence for covered cases."""
@@ -242,6 +337,8 @@ class Audit:
         require(len(runs) == 1, "expected one audit run")
         run = runs[0]
         require(run["phase"] in {"audit", "reaudit"}, "case evidence only writable during audit or reaudit")
+        require(not (run["phase"] == "audit" and run.get("readiness_required") and not run.get("readiness")),
+                "Phase 0 readiness not recorded: run record-readiness before discovery verdicts")
         cases = {}
         for fact in facts:
             key = fact["meta"]["audit_key"]
@@ -322,6 +419,11 @@ class Audit:
         changes = {slot: copy.deepcopy(result), slot + "_recorded_at": datetime.now(timezone.utc).isoformat()}
         if slot == "reaudit":
             changes["reaudit_attempts"] = fact["meta"].get("reaudit_attempts", []) + [copy.deepcopy(result)]
+            if result["status"] == "failed" and fact["meta"].get("resolution"):
+                # The failure reproduces after all: the resolution no longer holds.
+                changes["resolution"] = None
+                changes["resolution_history"] = fact["meta"].get("resolution_history", []) + [
+                    {**fact["meta"]["resolution"], "voided_by": "failed re-audit", "voided_at": changes[slot + "_recorded_at"]}]
         return acknowledgment, changes
 
     def record_sweep(self, path: Path) -> dict:
@@ -392,6 +494,42 @@ class Audit:
                     planning_ms=saved["planning_ms"], browser_ms=saved["browser_ms"],
                     end_to_end_ms=end-start)
 
+    def resolve(self, case_id: str, resolution: dict) -> dict:
+        """Settle a frozen failure without a passing re-audit, or reopen it after an owner answer.
+
+        cannot_reproduce: {"attempt": what the repair tried on which build} -- counts as passed.
+        owner_question: {"question", "failures": [attempt failure notes]} -- only when the same failure
+        occurred twice (convergence rule); the run then ends partial with the question listed.
+        reopen: {"owner_answer"} -- clears the resolution so the case is repaired under the answer."""
+        fact = self.one("run")
+        run = fact["meta"]
+        require(run["phase"] in {"fix", "deploy", "reaudit"}, "resolutions apply after the initial audit freezes")
+        require(case_id in run.get("failed_ids", []), "only a frozen failure can be resolved")
+        case_fact = self.one("case:" + case_id)
+        meta = case_fact["meta"]
+        kind = resolution.get("kind")
+        now = datetime.now(timezone.utc).isoformat()
+        history = meta.get("resolution_history", [])
+        if kind == "reopen":
+            require(nonempty(resolution.get("owner_answer")), "reopen requires the owner's answer")
+            require(meta.get("resolution"), "case has no resolution to reopen")
+            change = {"resolution": None, "resolution_history": history + [
+                {**meta["resolution"], "reopened_at": now, "owner_answer": resolution["owner_answer"]}]}
+        else:
+            require(kind in RESOLUTIONS, "kind must be cannot_reproduce, owner_question or reopen")
+            if kind == "cannot_reproduce":
+                require(nonempty(resolution.get("attempt")) and nonempty(resolution.get("build")),
+                        "cannot_reproduce requires what was tried and the build it was tried on")
+            else:
+                require(nonempty(resolution.get("question")), "owner_question requires the exact question")
+                failures = resolution.get("failures")
+                require(isinstance(failures, list) and converged(failures),
+                        "convergence rule: an owner question needs the same failure twice (failures list)")
+            change = {"resolution": {**copy.deepcopy(resolution), "recorded_at": now}}
+        require(redact_secrets(json.dumps(change, default=str)) == json.dumps(change, default=str), "redact resolution")
+        self.patch(case_fact, change)
+        return {"case_id": case_id, "settlement": settlement({**meta, **change})}
+
     def advance(self, gate: dict) -> dict:
         fact = self.one("run")
         run = fact["meta"]
@@ -430,10 +568,13 @@ class Audit:
                               "discovery_evidence": gate["discovery_evidence"], "frozen_at": datetime.now(timezone.utc).isoformat()})
         elif phase == "fix":
             fixes = gate.get("fixes", {})
-            require(set(fixes) == set(run["failed_ids"]), "fix evidence must cover every frozen failure")
+            by_id = {c["case_id"]: c for c in cases}
+            still_open = {i for i in run["failed_ids"] if settlement(by_id[i]) == "open"}
+            require(set(fixes) == still_open, "fix evidence must cover every frozen failure that is still open")
             require(all(isinstance(v, dict) and nonempty(v.get("commit")) and nonempty(v.get("validation")) for v in fixes.values()),
                     "each fix needs commit and regression validation evidence")
-            self.patch(fact, {"phase": "deploy", "fixes": fixes})
+            self.patch(fact, {"phase": "deploy", "fixes": fixes,
+                              "fix_rounds": run.get("fix_rounds", []) + [sorted(fixes)]})
         elif phase == "deploy":
             deployment = gate.get("deployment", {})
             require(nonempty(deployment.get("build")) and nonempty(deployment.get("evidence"))
@@ -448,19 +589,47 @@ class Audit:
                                if n["meta"]["audit_key"].startswith("neighbor:")), "no failed re-audit to repair")
                 self.patch(fact, {"phase": "fix", "deployment_history": run.get("deployment_history", []) + [run["deployment"]]})
                 return self.status()
-            neighbors = [f["meta"] for f in self.facts() if f["meta"]["audit_key"].startswith("neighbor:")]
-            require(all(n.get("reaudit", {}).get("status") == "passed"
-                        and n["reaudit"]["build"] == run["deployment"]["build"] for n in neighbors),
-                    "adjacent regression controls must pass current deployment")
-            require(all(c.get("reaudit", {}).get("status") == "passed" and c["reaudit"]["build"] == run["deployment"]["build"]
-                        for c in cases if c["case_id"] in run["failed_ids"]),
-                    "failed cases must pass deployed re-audit")
+            blockers = self.completion_blockers(run, cases)
+            require(not [b for b in blockers if b.startswith("adjacent")], "adjacent regression controls must pass current deployment: "
+                    + "; ".join(b for b in blockers if b.startswith("adjacent")))
+            require(not blockers, "failed cases must pass deployed re-audit, close as cannot_reproduce or end as an owner question: "
+                    + "; ".join(blockers))
+            open_work = gate.get("open_work")
+            require(isinstance(open_work, list) and not open_work,
+                    "completion guard: open_work must be an empty list (no live lease, gate check, held failure or sweep)")
             require(gate.get("cleanup_verified") is True and nonempty(gate.get("cleanup_evidence")), "verified cleanup required")
-            self.patch(fact, {"phase": "partial" if any(c["initial"]["status"] == "blocked" for c in cases) else "complete",
-                              "cleanup_evidence": gate["cleanup_evidence"]})
+            by_id = {c["case_id"]: c for c in cases}
+            questions = {i: by_id[i]["resolution"]["question"] for i in run["failed_ids"] if settlement(by_id[i]) == "owner_question"}
+            closed = sorted(i for i in run["failed_ids"] if settlement(by_id[i]) == "cannot_reproduce")
+            partial = questions or any(c["initial"]["status"] == "blocked" for c in cases)
+            self.patch(fact, {"phase": "partial" if partial else "complete", "cleanup_evidence": gate["cleanup_evidence"],
+                              "owner_questions": questions, "closed_cannot_reproduce": closed})
         else:
             raise ValueError(f"cannot advance phase {phase}")
         return self.status()
+
+    def completion_blockers(self, run: dict, cases: list[dict], facts=None) -> list[str]:
+        """Why the re-audit cannot close. A frozen failure settles by a pass (carried across deployments
+        unless a later attempt failed), cannot_reproduce, or an owner question. A neighbor must pass the
+        current deployment when the latest fix round touched the case it guards; otherwise its latest pass carries."""
+        if run.get("phase") != "reaudit":
+            return []
+        facts = self.facts() if facts is None else facts
+        by_id = {c["case_id"]: c for c in cases}
+        out = [f"{i} is open" for i in run.get("failed_ids", []) if settlement(by_id[i]) == "open"]
+        touched = set(run.get("fixes", {}))
+        build = run["deployment"]["build"]
+        for neighbor in (f["meta"] for f in facts if f["meta"]["audit_key"].startswith("neighbor:")):
+            attempts = neighbor.get("reaudit_attempts") or ([neighbor["reaudit"]] if neighbor.get("reaudit") else [])
+            last = attempts[-1] if attempts else {}
+            if neighbor["scenario"].get("regression_for") in touched:
+                ok = last.get("status") == "passed" and last.get("build") == build
+            else:
+                ok = last.get("status") == "passed"
+            if not ok:
+                out.append(f"adjacent {neighbor['case_id']} has no passing re-audit" + (" on the current deployment" if
+                           neighbor["scenario"].get("regression_for") in touched else ""))
+        return out
 
     def _cases(self, run: dict, facts=None) -> list[dict]:
         if facts is None:
@@ -494,7 +663,13 @@ class Audit:
                 if state == "not_run":
                     state = "partial" if case["case_id"] in with_evidence else "untouched"
                 inventory_counts[state] += 1
+        by_id = {c["case_id"]: c for c in cases}
+        settlements = {i: settlement(by_id[i]) for i in run.get("failed_ids", []) if i in by_id}
         return {"project": self.project, "run": self.run, "phase": run["phase"], "counts": counts,
+                "settlements": settlements,
+                "owner_questions": {i: by_id[i]["resolution"]["question"] for i, s in settlements.items() if s == "owner_question"},
+                "completion_blockers": self.completion_blockers(run, cases, facts),
+                "readiness": run.get("readiness"),
                 "inventory_counts": inventory_counts, "added_cases": len(cases) - len(original) if original else None,
                 "coverage_links": links,
                 "sweeps": sweeps,
@@ -512,8 +687,17 @@ class Audit:
                  f"All cases: {json.dumps(status['counts'], sort_keys=True)}", "",
                  "Blocked cases are untested; they are never counted as passes.", "",
                  f"Target: {run['target']}", f"Initial build: {run['initial_build']}", ""]
+        if status["owner_questions"]:
+            lines.extend(["## Owner questions (same failure twice; the case ends here until the owner answers)", ""])
+            lines.extend(f"- {i}: {q}" for i, q in sorted(status["owner_questions"].items()))
+            lines.append("")
+        closed = sorted(i for i, s in status["settlements"].items() if s == "cannot_reproduce")
+        if closed:
+            lines.extend(["## Closed: could not reproduce (counted as passed)", "", *[f"- {i}" for i in closed], ""])
         for item in [*status["cases"], *status["regression_neighbors"]]:
             lines.extend([f"## {item['case_id']}: {item['scenario'].get('title', '')}", ""])
+            if item.get("resolution"):
+                lines.extend([f"Resolution: {item['resolution']['kind']}", ""])
             if item["scenario"].get("regression_for"):
                 lines.extend([f"Adjacent regression for: {item['scenario']['regression_for']}", ""])
             for slot, result in [("Initial", item.get("initial", {})),
@@ -547,6 +731,8 @@ def main(argv: list[str] | None = None) -> int:
     init.add_argument("--input", required=True)
     init.add_argument("--target", required=True)
     init.add_argument("--build", required=True)
+    init.add_argument("--require-readiness", action="store_true",
+                      help="refuse discovery verdicts until record-readiness passes (Phase 0 gate)")
     add = sub.add_parser("add-case")
     add.add_argument("--input", required=True)
     reconcile = sub.add_parser("reconcile")
@@ -560,6 +746,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("record-smoke").add_argument("--input", required=True)
     sub.add_parser("record-batch").add_argument("--input", required=True)
     sub.add_parser("record-sweep").add_argument("--input", required=True)
+    sub.add_parser("record-readiness", help="Phase 0: identities, fixture bundles, stacks and per-role smoke").add_argument("--input", required=True)
+    resolve = sub.add_parser("resolve", help="cannot_reproduce, owner_question (same failure twice) or reopen")
+    resolve.add_argument("--case", required=True)
+    resolve.add_argument("--input", required=True)
     advance = sub.add_parser("advance")
     advance.add_argument("--input", required=True)
     sub.add_parser("status")
@@ -574,7 +764,7 @@ def main(argv: list[str] | None = None) -> int:
             with open(args.input, encoding="utf-8") as handle:
                 data = json.load(handle)
         if args.command == "init":
-            output = audit.init(data, args.target, args.build)
+            output = audit.init(data, args.target, args.build, require_readiness=args.require_readiness)
         elif args.command == "reconcile":
             output = audit.reconcile(data["inventory"], data["links"])
         elif args.command == "check":
@@ -588,6 +778,10 @@ def main(argv: list[str] | None = None) -> int:
             output = audit.record_sweep(Path(args.input))
         elif args.command == "record":
             output = audit.record(args.case, data, receipt=args.receipt)
+        elif args.command == "record-readiness":
+            output = audit.record_readiness(data)
+        elif args.command == "resolve":
+            output = audit.resolve(args.case, data)
         elif args.command == "advance":
             output = audit.advance(data)
         elif args.command == "add-case":

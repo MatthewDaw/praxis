@@ -30,12 +30,14 @@ class MemoryPraxis:
                               and all(r['meta'].get(k) == v for k, v in meta.items())])
 
     def _request(self, method, path, body, space, snapshot):
-        assert (method, path) == ('POST', '/insights')
+        assert method == 'POST' and path in ('/insights', '/insights/batch')
         assert body['raw'] is True  # no semantic dedup of similarly named distinct cases
-        self.next_id += 1
-        row = {'id': str(self.next_id), 'meta': copy.deepcopy(body['meta'])}
-        self.rows[(space, snapshot, row['id'])] = row
-        return {'id': row['id']}
+        self.calls = getattr(self, 'calls', []) + [path]
+        for item in body['insights'] if path == '/insights/batch' else [body]:
+            self.next_id += 1
+            row = {'id': str(self.next_id), 'meta': copy.deepcopy(item['meta'])}
+            self.rows[(space, snapshot, row['id'])] = row
+        return {'id': str(self.next_id)}
 
     def patch_meta(self, cid, data, space, snapshot):
         self.rows[(space, snapshot, cid)]['meta'].update(copy.deepcopy(data))
@@ -101,11 +103,11 @@ def test_frozen_failures_and_deployment_gate(audit):
         audit.record('B', evidence(build='sha2'))
     audit.record('A', evidence('failed', 'sha2'))
     with pytest.raises(ValueError, match='must pass'):
-        audit.advance({'observed_build': 'sha2', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all'})
+        audit.advance({'observed_build': 'sha2', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all', 'open_work': []})
     with pytest.raises(ValueError, match='rerun_reason'):
         audit.record('A', evidence(build='sha2'))
     audit.record('A', {**evidence(build='sha2'), 'rerun_reason': 'Repeat after correcting the fixture'})
-    audit.advance({'observed_build': 'sha2', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all'})
+    audit.advance({'observed_build': 'sha2', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all', 'open_work': []})
     assert audit.status()['phase'] == 'complete'
     assert audit.one('case:A')['meta']['initial']['status'] == 'failed'
     assert len(audit.one('case:A')['meta']['reaudit_attempts']) == 2
@@ -117,7 +119,7 @@ def test_blocked_never_green_and_partial_completion(audit):
     freeze(audit)
     deploy(audit)
     audit.record('A', evidence(build='sha2'))
-    audit.advance({'observed_build': 'sha2', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all'})
+    audit.advance({'observed_build': 'sha2', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all', 'open_work': []})
     assert audit.status()['phase'] == 'partial'
     assert not audit.status()['full_coverage']
     assert audit.status()['counts']['blocked'] == 1
@@ -174,9 +176,9 @@ def test_failed_reaudit_returns_to_fix_and_neighbors_cannot_hide_failures(audit)
                   'healthy': True, 'migrations_verified': True, 'evidence': 'release:sha3'}})
     audit.record('A', evidence(build='sha3'))
     with pytest.raises(ValueError, match='adjacent'):
-        audit.advance({'observed_build': 'sha3', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all'})
+        audit.advance({'observed_build': 'sha3', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all', 'open_work': []})
     audit.record('NEIGHBOR', evidence(build='sha3'))
-    audit.advance({'observed_build': 'sha3', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all'})
+    audit.advance({'observed_build': 'sha3', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all', 'open_work': []})
     assert audit.status()['phase'] == 'complete'
     assert audit.one('run')['meta']['failed_ids'] == ['A']
     assert audit.one('run')['meta']['deployment_history'][0]['build'] == 'sha2'
@@ -230,7 +232,7 @@ def test_report_contains_reaudit_deployment_and_cleanup(audit):
     audit.add_case({'id': 'NEIGHBOR', 'regression_for': 'A', 'title': 'List teams'})
     audit.record('A', evidence(build='sha2'))
     audit.record('NEIGHBOR', evidence(build='sha2'))
-    audit.advance({'observed_build': 'sha2', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all'})
+    audit.advance({'observed_build': 'sha2', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all', 'open_work': []})
     report = audit.report()
     assert 'Re-audit attempt 1: passed' in report
     assert 'Adjacent regression for: A' in report
@@ -374,3 +376,137 @@ def test_blocked_smoke_can_be_retried_after_a_fixture_change(audit):
     smoke = audit.status()["smoke"]["A"]
     assert smoke["result"]["status"] == "passed"
     assert smoke["prior_attempts"][0]["result"]["status"] == "blocked"
+
+
+DONE = {'observed_build': 'sha2', 'cleanup_verified': True, 'cleanup_evidence': 'cleanup:all', 'open_work': []}
+
+
+def test_completion_guard_refuses_open_work(audit):
+    audit.record('A', evidence('failed'))
+    audit.record('B', evidence())
+    freeze(audit)
+    deploy(audit)
+    audit.record('A', evidence(build='sha2'))
+    with pytest.raises(ValueError, match='completion guard'):
+        audit.advance({**DONE, 'open_work': ['lease C-1 running']})
+    with pytest.raises(ValueError, match='completion guard'):
+        audit.advance({k: v for k, v in DONE.items() if k != 'open_work'})
+    audit.advance(DONE)
+    assert audit.status()['phase'] == 'complete'
+
+
+def test_cannot_reproduce_counts_as_passed_and_needs_no_fix(audit):
+    audit.record('A', evidence('failed'))
+    audit.record('B', evidence())
+    freeze(audit)
+    with pytest.raises(ValueError, match='what was tried'):
+        audit.resolve('A', {'kind': 'cannot_reproduce'})
+    with pytest.raises(ValueError, match='frozen failure'):
+        audit.resolve('B', {'kind': 'cannot_reproduce', 'attempt': 'x', 'build': 'sha1'})
+    out = audit.resolve('A', {'kind': 'cannot_reproduce', 'attempt': 'Saved a team twice in a browser; it persisted', 'build': 'sha1'})
+    assert out['settlement'] == 'cannot_reproduce'
+    audit.advance({'observed_build': 'sha1', 'fixes': {}})   # nothing open, nothing to fix
+    audit.advance({'observed_build': 'sha1', 'deployment': {'target': 'https://example.test', 'build': 'sha2',
+                   'healthy': True, 'migrations_verified': True, 'evidence': 'release:sha2'}})
+    audit.advance(DONE)
+    status = audit.status()
+    assert status['phase'] == 'complete'
+    assert audit.one('run')['meta']['closed_cannot_reproduce'] == ['A']
+    assert 'Closed: could not reproduce' in audit.report()
+
+
+def test_failure_after_cannot_reproduce_reopens_the_case(audit):
+    audit.record('A', evidence('failed'))
+    audit.record('B', evidence())
+    freeze(audit)
+    deploy(audit)
+    audit.resolve('A', {'kind': 'cannot_reproduce', 'attempt': 'tried', 'build': 'sha2'})
+    audit.record('A', evidence('failed', 'sha2'))
+    assert audit.status()['settlements']['A'] == 'open'
+    with pytest.raises(ValueError, match='A is open'):
+        audit.advance(DONE)
+
+
+def test_owner_question_only_through_the_convergence_rule(audit):
+    audit.record('A', evidence('failed'))
+    audit.record('B', evidence())
+    freeze(audit)
+    deploy(audit)
+    with pytest.raises(ValueError, match='convergence rule'):
+        audit.resolve('A', {'kind': 'owner_question', 'question': 'Which is right?',
+                            'failures': ['reviewer: test asserts a helper (attempt 1)', 'typecheck failed in apps/web']})
+    audit.resolve('A', {'kind': 'owner_question', 'question': 'Should the page keep the old layout?',
+                        'failures': ['reviewer: page still shows 3 rows (attempt 1 of 2)', 'reviewer: page still shows 4 rows (attempt 2 of 2)']})
+    assert audit.status()['completion_blockers'] == []
+    audit.advance(DONE)
+    assert audit.status()['phase'] == 'partial'
+    assert 'Should the page keep the old layout?' in audit.report()
+
+
+def test_reopen_after_owner_answer_requires_a_fix(audit):
+    audit.record('A', evidence('failed'))
+    audit.record('B', evidence())
+    freeze(audit)
+    audit.resolve('A', {'kind': 'owner_question', 'question': 'Q?', 'failures': ['same reason 1', 'same reason 2']})
+    audit.resolve('A', {'kind': 'reopen', 'owner_answer': 'Keep the new layout'})
+    with pytest.raises(ValueError, match='still open'):
+        audit.advance({'observed_build': 'sha1', 'fixes': {}})
+    history = audit.one('case:A')['meta']['resolution_history']
+    assert history[-1]['owner_answer'] == 'Keep the new layout'
+
+
+def test_pass_carries_across_deployments_and_untouched_neighbors_carry(audit):
+    audit.add_case({'id': 'C', 'title': 'Other', 'discovered_control': 'c', 'behavior_id': 'c', 'role': 'admin', 'sport': 'n/a', 'viewport': '1280x720'})
+    audit.record('A', evidence('failed'))
+    audit.record('B', evidence('failed'))
+    audit.record('C', {**evidence(), 'sport': 'n/a'})
+    freeze(audit)
+    audit.advance({'observed_build': 'sha1', 'fixes': {'A': {'commit': 'a', 'validation': 't'}, 'B': {'commit': 'b', 'validation': 't'}}})
+    audit.advance({'observed_build': 'sha1', 'deployment': {'target': 'https://example.test', 'build': 'sha2',
+                   'healthy': True, 'migrations_verified': True, 'evidence': 'release:sha2'}})
+    audit.add_case({'id': 'NA', 'regression_for': 'A', 'title': 'guards A'})
+    audit.record('A', evidence(build='sha2'))
+    audit.record('NA', evidence(build='sha2'))
+    audit.record('B', evidence('failed', 'sha2'))
+    audit.advance({'observed_build': 'sha2', 'retry_fixes': True})
+    audit.advance({'observed_build': 'sha2', 'fixes': {'B': {'commit': 'b2', 'validation': 't'}}})   # A already passed: not re-fixed
+    audit.advance({'observed_build': 'sha2', 'deployment': {'target': 'https://example.test', 'build': 'sha3',
+                   'healthy': True, 'migrations_verified': True, 'evidence': 'release:sha3'}})
+    audit.record('B', evidence(build='sha3'))
+    # A passed on sha2 and NA guards A, which this round did not touch: both carry
+    audit.advance({**DONE, 'observed_build': 'sha3'})
+    assert audit.status()['phase'] == 'complete'
+
+
+def test_readiness_gate_blocks_discovery_until_phase0(tmp_path):
+    a = Audit('sports', 'run-r', MemoryPraxis())
+    a.init({'scenarios': [{'id': 'A', 'roles': ['admin', 'coach']}, {'id': 'B', 'role': 'coach'}]},
+           'https://example.test', 'sha1', require_readiness=True)
+    with pytest.raises(ValueError, match='Phase 0'):
+        a.record('A', evidence())
+    ready = {'identities': {'admin': {'probe': 'ok', 'revision': 'r1'}, 'coach': {'probe': 'ok', 'revision': 'r1'}},
+             'fixture_bundles': {'teams': {'status': 'ready', 'provisioner': 'kit/fixture-tool.mjs team', 'probe': 'kit/probe.mjs teams',
+                                           'revision': 'r1', 'notes': 'kit/FIXTURES.md#teams'},
+                                 'payments': {'status': 'missing', 'reason': 'no sandbox key', 'affected_case_ids': ['B']}},
+             'stacks': ['http://127.0.0.1:5291'],
+             'smoke': [{'role': 'admin', 'route': '/teams', 'status': 'passed'}]}
+    with pytest.raises(ValueError, match='roles: coach'):
+        a.record_readiness(ready)
+    ready['smoke'].append({'role': 'coach', 'route': '/home', 'status': 'passed'})
+    del ready['identities']['coach']
+    with pytest.raises(ValueError, match='no seeded identity for roles: coach'):
+        a.record_readiness(ready)
+    ready['identities']['coach'] = {'probe': 'ok', 'revision': 'r1'}
+    assert a.record_readiness(ready)['gaps'] == {'payments': ['B']}
+    a.record('A', evidence())
+
+
+def test_init_registers_cases_in_bulk_and_resumes():
+    client = MemoryPraxis()
+    a = Audit('sports', 'run-bulk', client)
+    scenarios = [{'id': f'C{i}'} for i in range(250)]
+    a.init({'scenarios': scenarios}, 'https://example.test', 'sha1')
+    assert client.calls.count('/insights/batch') == 3 and client.calls.count('/insights') == 1
+    a.init({'scenarios': scenarios}, 'https://example.test', 'sha1')   # interrupted-init retry writes nothing new
+    assert client.calls.count('/insights/batch') == 3
+    assert a.status()['counts']['not_run'] == 250
