@@ -130,6 +130,30 @@ def recheck_steps(hand: dict) -> dict:
             "expected": res.get("expected"), "steps": steps}
 
 
+# Every prompt file and the placeholders its renderer fills. Prompts carry literal JSON examples ({"verdict": ...}), so they are
+# NEVER rendered with str.format: a stray brace there made every writer die in 0.4 s with KeyError(' status') (incident 118).
+# Drivers render a prompt with render_prompt(), which fills only the declared {name} placeholders and leaves every other brace alone.
+PROMPT_FIELDS = {
+    "checker-rules.md": {"speed_targets"},
+    "checker-turn.md": {"tip", "origin", "case", "role", "viewport", "route", "steps", "expected", "verdict_file", "progress_file",
+                        "checker_rules"},
+    "handson-turn.md": {"case", "fail_sigs", "last_failure", "wip_refs", "recheck"},
+    "review-fix.md": {"worktree", "turn", "files", "owner_rules", "reasons", "evidence", "diff"},
+    "review-rules.md": {"owner_rules"},
+    "worker-rules.md": {"wt", "branch", "budget", "handoff", "owner_rules", "origin", "turn", "max_files", "max_lines", "max_packages"},
+}
+
+
+def render_prompt(name: str, fields: dict) -> str:
+    """prompts/<name> with its declared placeholders filled from fields (missing ones become ""); other braces stay literal."""
+    declared = PROMPT_FIELDS[name]
+    extra = set(fields) - declared
+    if extra:
+        raise KeyError(f"{name}: undeclared prompt fields {sorted(extra)}")
+    text = (Path(__file__).resolve().parent / "prompts" / name).read_text()
+    return re.sub(r"\{(" + "|".join(sorted(declared)) + r")\}", lambda m: str(fields.get(m.group(1), "")), text)
+
+
 def checker_rules(speed_targets: dict | None = None) -> str:
     """The checker (audit/recheck turn) rules from prompts/checker-rules.md, with the operator's per-page speed targets."""
     text = (Path(__file__).resolve().parent / "prompts" / "checker-rules.md").read_text()
@@ -361,6 +385,29 @@ class Pipeline:
                                               "recheck_evidence": result.get("recheck_evidence"), "turn_dir": str(turn_dir),
                                               **{k: result[k] for k in ("covers", "split_off", "needs_migration") if result.get(k)}})
         return "candidate"
+
+    def on_writer_crash(self, case: str, exc: BaseException, model_started: bool, t: float | None = None) -> str:
+        """The writer driver raised. Before the model turn started (building the prompt, taking the tree) it is infrastructure: the
+        attempt is refunded, the retry backs off 2..30 min, the note is not a failure signature (so it never drives a convergence
+        stop) and shared/ALERT names it on the 1st and 3rd crash. After the turn started it is an attempt used. Returns
+        "refunded" | "charged". Drivers call it from their except block and print the full traceback (incident 118)."""
+        t = t or now()
+        lease = self.lease(case)
+        why = f"{type(exc).__name__}: {exc}"
+        if model_started:
+            lease.update(state="retry", next_at=t + 120, last_note=f"writer crashed: {why}"[:200])
+            self.save_lease(case, lease)
+            return "charged"
+        n = int(lease.get("crash_refunds") or 0) + 1
+        lease.update(state="retry", attempts=max(0, int(lease.get("attempts") or 0) - 1), crash_refunds=n,
+                     next_at=t + min(1800, 120 * 2 ** min(n, 4)),
+                     last_note=f"infrastructure (writer crashed before the model turn; attempt refunded): {why}"[:200])
+        self.save_lease(case, lease)
+        if n in (1, 3):
+            with (self.sh / "ALERT").open("a") as f:
+                f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} wire=writer crashed before the model turn on {case} "
+                        f"({n}x, not charged): {why[:160]}\n")
+        return "refunded"
 
     def close_cannot_reproduce(self, case: str, why: str) -> None:
         """Owner rule: could not reproduce = passed. No recheck, no attempt charged, not on the owner list."""

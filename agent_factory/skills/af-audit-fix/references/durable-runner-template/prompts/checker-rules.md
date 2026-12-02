@@ -14,3 +14,8 @@ example Restore of an archived record in the organization's settings, archived r
 person's page tabs), follow the app's normal navigation to where it lives (menus, tabs, settings sections, links)
 before calling it absent; spend up to 3 minutes searching. Only after that may it be recorded absent
 (feature_absent: true), naming the places you looked.
+
+Preconditions about you: when a scenario's steps say who you must be ("you are not a moderator", "a member without X") and the
+mapped actor cannot be that in this product (for example a coach who moderates his team's discussion), run the check as a fixture
+actor who satisfies the precondition, name that actor in actual, and keep the scenario's role string in the verdict. A route the
+app redirects for your role by design is not a failure by itself: judge the expected behavior where the app shows it for that role.

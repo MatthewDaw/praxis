@@ -87,6 +87,8 @@ turn killed a workflow after 10 minutes; Tailscale drops killed held ssh jobs; a
 | `deploy-kit.sh` | The install discipline: replay-test on the staging copy, verified backup, atomic move, ops-notes undo line |
 | `fake_project.py`, `replay_kit_scenarios.py` | A fake project (git repo, stub test runner, reviewer, review-fix turn, checker, stack hooks) and the scenarios that drive every reusable piece through it; replay-test runs them |
 
+Render every prompt with `pipeline_core.render_prompt(name, fields)` (declared placeholders only, `PROMPT_FIELDS`); never `str.format`, because the prompts carry literal JSON braces. A writer driver that raises before its model turn calls `Pipeline.on_writer_crash(case, exc, model_started=False)` and prints the traceback.
+
 Everything above is project-neutral: a new site writes config files and two small adapters (the stack hooks and
 the browser checker command), never a new gate or recheck runner.
 

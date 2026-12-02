@@ -236,6 +236,7 @@ def sc_checker_rules(e):
     check("Source-backed locations" in rules and "feature_absent" in rules, "source-backed locations")
     check("`/messages` pass at 2.5 s" in rules and "{speed_targets}" not in rules, "operator's per-page targets rendered")
     check("scenario's own budget" in e.pipeline().checker_rules(), "no targets configured: the scenario's budget")
+    check("Preconditions about you" in rules and "redirects for your role by design" in rules, "precondition and by-design redirect rule")
 
 
 def sc_gate_mechanical(e):
@@ -550,12 +551,60 @@ def sc_tsc_slot(e):
     check(not list((e.tmp / "slots").glob("slot*")), "slots released on exit")
 
 
+def sc_prompts_render(e):
+    """Incident 118: a brace in prompt text rendered with str.format killed every writer (KeyError(' status')). Every prompt declares its
+    placeholders (PROMPT_FIELDS), renders through render_prompt with literal JSON braces intact, the real renderers leave none unfilled,
+    and no template script renders text with str.format / format_map."""
+    import ast, re
+    core = e.core
+    pdir = Path(core.__file__).resolve().parent / "prompts"
+    check({p.name for p in pdir.glob("*.md")} == set(core.PROMPT_FIELDS), f"prompts without declared fields: {sorted(p.name for p in pdir.glob('*.md'))}")
+    for name, declared in core.PROMPT_FIELDS.items():
+        text = (pdir / name).read_text()
+        check(set(re.findall(r"\{([a-z_]+)\}", text)) == declared, f"{name}: placeholders differ from PROMPT_FIELDS")
+        out = core.render_prompt(name, {k: f"<<{k}>>" for k in declared})
+        check(all(f"{{{k}}}" not in out and f"<<{k}>>" in out for k in declared), f"{name}: a placeholder was not filled")
+        literal = text.count("{") - sum(text.count(f"{{{k}}}") for k in declared)
+        check(out.count("{") == literal, f"{name}: literal braces changed by rendering")
+    try:
+        core.render_prompt("review-rules.md", {"status": "x"})
+        check(False, "an undeclared field was accepted")
+    except KeyError:
+        pass
+    p = e.pipeline()
+    e.lease(p, "PR-1", owner_hands_on=True)
+    check("{" + "case}" not in p.handson_prompt("PR-1") and "{" + "speed_targets}" not in p.checker_rules(), "a real renderer left a placeholder")
+    for py in sorted(Path(core.__file__).resolve().parent.glob("*.py")):
+        for n in ast.walk(ast.parse(py.read_text())):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("format", "format_map"):
+                recv = n.func.value
+                literal_tpl = isinstance(recv, ast.Constant) and isinstance(recv.value, str) and "\n" in recv.value
+                check(not (literal_tpl or n.func.attr == "format_map" or (isinstance(recv, ast.Call) and getattr(recv.func, "attr", "") == "read_text")),
+                      f"{py.name}:{n.lineno} renders text with str.{n.func.attr}; use render_prompt / str.replace")
+
+
+def sc_writer_crash_before_turn_refunded(e):
+    """Incident 118: a writer that raises before its model turn is infrastructure (refunded, backed off, ALERTed, never a failure
+    signature); after the turn started it is an attempt used."""
+    p = e.pipeline()
+    e.lease(p, "WC-1", attempts=4, state="running", converge=True)
+    check(p.on_writer_crash("WC-1", KeyError(" status"), False, t=1000.0) == "refunded", "pre-turn crash not refunded")
+    ls = p.lease("WC-1")
+    check(ls["attempts"] == 3 and ls["state"] == "retry" and ls["next_at"] >= 1240, f"pre-turn crash lease: {ls}")
+    check(e.core.failure_sig(ls["last_note"]) is None, "pre-turn crash became a failure signature")
+    check("WC-1" in (p.sh / "ALERT").read_text(), "no ALERT for a pre-turn crash")
+    e.lease(p, "WC-2", attempts=4, state="running")
+    check(p.on_writer_crash("WC-2", RuntimeError("boom"), True, t=1000.0) == "charged", "in-turn crash not charged")
+    check(p.lease("WC-2")["attempts"] == 4 and e.core.failure_sig(p.lease("WC-2")["last_note"]), "in-turn crash changed")
+
+
 SCENARIOS = [sc_convergence_stop, sc_attempt_caps, sc_cannot_reproduce_closes, sc_no_change_in_loop_goes_to_recheck,
              sc_verify_first, sc_verify_first_verbatim, sc_missing_lease_is_queued, sc_rejudge_speed_pass,
              sc_checker_rules, sc_gate_mechanical, sc_rounds_cycle, sc_later_failure_supersedes_pass,
              sc_converge_stall_never_unverifiable, sc_hands_on_stale_release, sc_writers_by_memory, sc_triage,
              sc_completion_guard, sc_crash_loop, sc_no_progress, sc_overseer_limits, sc_disk_wire, sc_tsc_slot,
-             sc_hands_on_auto_dispatch, sc_hands_on_auto_stale_retry_then_park, sc_hands_on_fix_phase_cap]
+             sc_hands_on_auto_dispatch, sc_hands_on_auto_stale_retry_then_park, sc_hands_on_fix_phase_cap,
+             sc_prompts_render, sc_writer_crash_before_turn_refunded]
 # The reusable gate, recheck runner, lane stack, fixture kit and supervision scripts, each against a fake project.
 _kit = load(HERE, "replay_kit_scenarios")
 SCENARIOS += _kit.SCENARIOS
