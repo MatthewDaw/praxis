@@ -123,10 +123,12 @@ class Runner:
             handle.write(line + "\n")
 
     def check_item(self, case: str, tip: str, lane, verdicts: Path, progress: Path) -> dict:
-        """What the checker replays: the handoff's latest failing result, else the inventory scenario."""
+        """What the checker replays: the inventory scenario as it reads NOW; the handoff's latest failing result only fills a
+        field the scenario lacks. A corrected scenario must reach the next sweep (row 119): the failing result carries the
+        wording it failed against, so preferring it re-runs the old steps and expected text forever."""
         res = (self.p.handoff(case).get("case") or {}).get("result") or {}
         sc = self.scenarios().get(case, {})
-        item = {"case": case, **{k: res.get(k) or sc.get(k) for k in ("role", "viewport", "route", "steps", "expected")}}
+        item = {"case": case, **{k: sc.get(k) or res.get(k) for k in ("role", "viewport", "route", "steps", "expected")}}
         steps = item["steps"] if isinstance(item["steps"], list) else [item["steps"]] if item["steps"] else []
         text = (HERE / self.cfg["checker_prompt"]).read_text()
         for key, value in {"{tip}": tip, "{origin}": self.origin(lane), "{case}": case, "{role}": item["role"],

@@ -109,7 +109,9 @@ the browser checker command), never a new gate or recheck runner.
    (`["bin/lane-stack.sh"]`), `checker_cmd` (runs the browser checks of one window: reads `AUDIT_CHECKS_FILE`, a
    list of `{case, role, viewport, route, steps, expected, prompt}`, touches `AUDIT_PROGRESS_DIR/<case>` while it
    works and writes `AUDIT_VERDICTS_DIR/<case>.json` `{"verdict", "result"}`), `units_file`,
-   `original_verdicts_file`, `scenarios_file`, `batch`.
+   `original_verdicts_file`, `scenarios_file`, `batch`. The checker gets each case's steps and expected text from
+   `scenarios_file` as it reads at the window, never from a copy (the failing handoff result only fills a missing
+   field), so correct a scenario there and only there (incident row 119).
 6. `<root>/fixtures.json` (from `fixtures.example.json`), then `bin/fixture_kit.py --root <root> readiness --lane N
    --origin <url> --out readiness.json` and `af_audit_fix record-readiness --input readiness.json`.
 7. Writers commit one commit per candidate on the work branch with the trailer `Audit-Case: <case>` and report

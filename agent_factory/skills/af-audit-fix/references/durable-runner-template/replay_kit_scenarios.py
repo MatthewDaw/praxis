@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -467,6 +468,44 @@ def sc_lane_stack_hooks(e):
         fp.stop_lanes()
 
 
+def sc_sweep_sees_current_scenario_and_fixtures(e):
+    """Row 119: a corrected scenario and a new fixture seed both reach the next sweep. The checker gets the scenario's
+    steps and expected text, not the wording the handoff failed against; a healthy lane whose fixture files changed is
+    re-provisioned in place (same processes), and an unchanged one is left alone."""
+    fp = e.fake()
+    _, r = runner(e, fp, scenarios_file="scenarios.json")
+    p = r.p
+    try:
+        landed(e, p, "A")   # its handoff result: steps ["open /teams"], expected "saves"
+        (fp.root / "scenarios.json").write_text(json.dumps({"scenarios": [
+            {"id": "A", "role": "member", "viewport": "1280x720", "route": "/library", "steps": ["open /library"], "expected": "corrected"}]}))
+        work = Path(tempfile.mkdtemp(dir=fp.root))
+        item = r.check_item("A", fp.pin, 1, work, work)
+        check(item["expected"] == "corrected" and item["steps"] == ["open /library"] and item["role"] == "member",
+              f"the checker got the handoff's old wording, not the scenario: {item['expected']} {item['steps']}")
+        check("open /library" in item["prompt"] and "corrected" in item["prompt"], "the prompt carries the scenario's text")
+        landed(e, p, "Z")
+        check(r.check_item("Z", fp.pin, 1, work, work)["expected"] == "saves", "a case the inventory lacks keeps its handoff text")
+        hooks = fp.root / "stack-hooks.sh"
+        hooks.write_text(hooks.read_text() + 'stack_provision() { echo x >> "$LANE_DIR/provisioned.log"; }\n')
+        (fp.root / "fixtures.json").write_text('{"seed": 1}')
+        ls = ["bash", str(e.bindir / "lane-stack.sh")]
+        run = lambda *a: subprocess.run([*ls, *a], capture_output=True, text=True)
+        count = lambda: len((fp.root / "lanes/3/provisioned.log").read_text().split())
+        check(run("start", "3", fp.pin).returncode == 0 and count() == 1, "first start provisions")
+        pid = (fp.root / "lanes/3/state/pids").read_text()
+        out = run("start", "3", fp.pin)
+        check(out.returncode == 0 and "already serving" in out.stderr and count() == 1, "unchanged fixtures: start is a no-op")
+        (fp.root / "fixtures.json").write_text('{"seed": 1, "failed_job": true}')
+        out = run("start", "3", fp.pin)
+        check(out.returncode == 0 and count() == 2 and "re-provisioned" in out.stderr, f"a new seed never reached the lane: {out.stderr[-300:]}")
+        check((fp.root / "lanes/3/state/pids").read_text() == pid and run("health", "3", fp.pin).returncode == 0,
+              "re-provisioning restarted the stack")
+        check("already serving" in run("start", "3", fp.pin).stderr and count() == 2, "after re-provisioning the lane is current")
+    finally:
+        fp.stop_lanes()
+
+
 def sc_fixture_kit_contract(e):
     """Phase 0: idempotent provisioners (run twice), probes through the app, explicit gaps; a bundle whose probe or
     second provisioner run fails is never recorded ready."""
@@ -617,6 +656,6 @@ SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_
              sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
              sc_gate_no_change_routes, sc_gate_two_slots, sc_gate_stop_between_cases, sc_gate_conflict_and_foreign_landings,
              sc_recheck_normal_hold_release_and_neighbors, sc_recheck_rounds_runner, sc_recheck_broken_stack_is_infra,
-             sc_recheck_memory_sustained_and_triage, sc_lane_stack_hooks, sc_fixture_kit_contract,
+             sc_recheck_memory_sustained_and_triage, sc_lane_stack_hooks, sc_sweep_sees_current_scenario_and_fixtures, sc_fixture_kit_contract,
              sc_watchdog_one_pass_wires, sc_memguard_never_kills_a_main_process, sc_overseer_report_is_verified,
              sc_install_units_and_deploy_kit]

@@ -62,7 +62,9 @@ each identity and bundle declares an idempotent `provisioner` (run twice; both r
 verifies it through the app; a bundle that cannot exist yet declares `missing` with its `affected_case_ids`; `smoke`
 lists a key page per role. `fixture_kit.py --root R readiness --lane N --origin URL --out readiness.json` writes the
 record below (a bundle whose probe fails is never recorded ready); `fixture_kit.py probe` is the batch-boundary
-identity probe (a failing identity is re-provisioned once). `lane-stack.sh` runs it as the `stack_provision` hook.
+identity probe (a failing identity is re-provisioned once). `lane-stack.sh` runs it as the `stack_provision` hook, and
+runs it again on a healthy lane whenever `$STACK_FIXTURE_FILES` (default `<root>/fixtures.json`; list the provisioner
+scripts too) changed since that lane was provisioned, so a new seed reaches a recheck lane that stays up (row 119).
 
 ```bash
 python -m agent_factory.af_audit_fix --project P --org O --run R init --input inventory.json \

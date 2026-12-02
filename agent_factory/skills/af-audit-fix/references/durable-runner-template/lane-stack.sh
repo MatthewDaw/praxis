@@ -5,7 +5,8 @@
 #   stack_checkout   put the code at $TIP into $LANE_DIR/target (default: a detached git worktree of $STACK_REPO)
 #   stack_db_start   start the lane's database on $PORT_DB (data under $LANE_DIR, never shared)
 #   stack_app_start  start API/worker/web in the background on $PORT_API/$PORT_WEB; append every PID to $LANE_DIR/state/pids
-#   stack_provision  (optional) create and verify the fixtures (fixture_kit.py readiness --lane $LANE)
+#   stack_provision  (optional) create and verify the fixtures (fixture_kit.py readiness --lane $LANE); idempotent: it is
+#                    run again on a healthy stack whenever $STACK_FIXTURE_FILES changed since the lane was provisioned (row 119)
 #   stack_health     exit 0 only when the stack serves exactly $TIP (e.g. the API's buildId == $TIP), all parts up
 #   stack_teardown   (optional) stop the database and anything the hooks started outside state/pids
 # Every path a hook writes is under $LANE_DIR (stack-relative config survives a worktree move; row 83). Processes are
@@ -19,6 +20,7 @@ STACK_HOOKS=${STACK_HOOKS:-$ROOT/stack-hooks.sh}
 STACK_REPO=${STACK_REPO:-$ROOT/repo.git}
 STACK_BASE_PORT=${STACK_BASE_PORT:-20000}; STACK_PORTS_PER_LANE=${STACK_PORTS_PER_LANE:-10}
 STACK_START_TIMEOUT=${STACK_START_TIMEOUT:-600}
+STACK_FIXTURE_FILES=${STACK_FIXTURE_FILES:-$ROOT/fixtures.json}   # what the fixtures are provisioned FROM (space-separated; globs allowed)
 LANE_DIR=$ROOT/lanes/$LANE
 BASE=$((STACK_BASE_PORT + LANE * STACK_PORTS_PER_LANE))
 PORT_WEB=$BASE PORT_API=$((BASE + 1)) PORT_DB=$((BASE + 2)) PORT_WORKER=$((BASE + 3))
@@ -68,6 +70,10 @@ kill_pids() {
   rm -f "$LANE_DIR/state/pids"
 }
 
+# shellcheck disable=SC2086
+fixture_fingerprint() { { cat $STACK_FIXTURE_FILES 2>/dev/null || true; } | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-16; }
+fixtures_current() { [ "$(cat "$LANE_DIR/state/fixtures" 2>/dev/null)" = "$(fixture_fingerprint)" ]; }
+
 healthy() {
   [ -f "$LANE_DIR/state/stack-ready" ] && [ "$(cat "$LANE_DIR/state/build" 2>/dev/null)" = "${TIP:-$(cat "$LANE_DIR/state/build" 2>/dev/null)}" ] \
     && TIP=${TIP:-$(cat "$LANE_DIR/state/build")} stack_health
@@ -81,7 +87,12 @@ case $CMD in
     kill_pids; stack_teardown; rm -f "$LANE_DIR/state/stack-ready"; log "stopped" ;;
   start)
     [ -n "$TIP" ] || { log "start needs a TIP"; exit 2; }
-    if healthy; then log "already serving ${TIP:0:12}"; exit 0; fi
+    if healthy; then
+      if fixtures_current; then log "already serving ${TIP:0:12}"; exit 0; fi
+      # A new fixture seed must reach a stack that stays up (a recheck lane reused across sweeps never re-provisioned, row 119)
+      stack_provision || { log "fixture re-provisioning failed"; exit 1; }
+      fixture_fingerprint > "$LANE_DIR/state/fixtures"; log "fixtures changed: re-provisioned, serving ${TIP:0:12}"; exit 0
+    fi
     kill_pids; rm -f "$LANE_DIR/state/stack-ready"
     repo_locked stack_checkout || { log "checkout of ${TIP:0:12} failed"; exit 1; }
     stack_db_start
@@ -95,6 +106,7 @@ case $CMD in
       sleep 1
     done
     stack_provision || { log "fixture provisioning failed"; kill_pids; stack_teardown; exit 1; }
+    fixture_fingerprint > "$LANE_DIR/state/fixtures"
     touch "$LANE_DIR/state/stack-ready"; log "ready at $ORIGIN serving ${TIP:0:12}" ;;
   *) log "unknown command $CMD"; exit 2 ;;
 esac
