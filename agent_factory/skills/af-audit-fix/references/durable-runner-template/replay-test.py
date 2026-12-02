@@ -327,6 +327,104 @@ def sc_hands_on_stale_release(e):
     check(out["stack_hold_released"] and not p.stack_hold.exists(), "no fresh heartbeat -> hold released")
 
 
+def _hb(p, case, mtime):
+    p.heartbeats.mkdir(parents=True, exist_ok=True)
+    (p.heartbeats / case).touch()
+    os.utime(p.heartbeats / case, (mtime, mtime))
+
+
+def sc_hands_on_auto_dispatch(e):
+    """Row 116: no coordinator heartbeat within after_s -> an automatic hands-on turn; a coordinator heartbeat -> no
+    dispatch and no park ever; an old heartbeat or the turn's own is not a coordinator; a failed turn -> one retry turn;
+    a handed-back turn ends hands-on; the queue row is a hands-on handoff note, not an owner question."""
+    p = e.pipeline()
+    t = time.time()
+    e.core.wj(p.final_file, {"mode": "rounds", "phase": "fix", "fix_started_ts": t - 7200})
+    e.lease(p, "A", converge=True, attempts=2)
+    for i in (1, 2):
+        p.charge("A", "rejected: no focused regression test file with a known runner")
+        p.converge_gate("A")
+    la = p.lease("A")
+    check(la["owner_hands_on"] and la["auto_handson_turns"] == 0 and la["handson_clock_since"], f"escalation did not start the clock: {la}")
+    row = e.core.rows(p.handson_queue)[-1]
+    check("hands-on handoff" in row["detail"] and "Owner question" not in row["detail"], f"queue detail: {row}")
+    check(p.handson_decision("A", la, t)[0] == "wait", "dispatched inside the coordinator grace")
+    check(p.handson_decision("A", la, t + 400)[0] == "dispatch", "no dispatch without a coordinator")
+    _hb(p, "A", la["hands_on_since"] - 1000)
+    check(p.handson_decision("A", la, t + 400)[0] == "dispatch", "an old heartbeat counted as a coordinator")
+    e.lease(p, "C", converge=True, owner_hands_on=True, hands_on_since=t - 400, handson_clock_since=t - 7000, auto_handson_turns=2)
+    _hb(p, "C", t - 60)
+    check(p.handson_decision("C", None, t)[0] == "coordinator", "coordinator heartbeat ignored")
+    check("C" not in p.handson_tick(t)["parked"] and p.lease("C")["owner_hands_on"], "the coordinator's case was parked")
+    check("A" in p.handson_tick(t + 400)["dispatch"], "handson_tick did not list the due case")
+    p.start_auto_handson("A", "test", t + 400)
+    _hb(p, "A", t + 500)
+    check(p.coordinator_age("A", p.lease("A"), t + 500) is None, "the automatic turn's heartbeat counted as a coordinator")
+    check(p.handson_decision("A", None, t + 500)[0] == "busy", "a running automatic turn dispatched again")
+    check(not p.release_stale_hands_on(ages={"A": 60})["released"], "a live automatic turn was released")
+    la = p.lease("A"); la.update(state="retry", last_note="verify-first: the recheck steps still fail"); p.save_lease("A", la)
+    la = p.auto_handson_turn_end("A", t + 600)
+    check(la["owner_hands_on"] and not la["auto_handson_active"], f"turn end: {la}")
+    check(p.handson_decision("A", la, t + 601)[0] == "dispatch", "no retry turn after a failed automatic turn")
+    prompt = p.handson_prompt("A", ["refs/audit-wip/1-A-unverified"])
+    check("refs/audit-wip/1-A-unverified" in prompt and "known runner" in prompt and "75%" in prompt and "{" + "recheck}" not in prompt, "hands-on prompt")
+    e.lease(p, "B", converge=True, owner_hands_on=True, hands_on_since=t - 400)
+    p.start_auto_handson("B", "test", t)
+    lb = p.lease("B"); lb["state"] = "candidate"; p.save_lease("B", lb)
+    lb = p.auto_handson_turn_end("B", t + 5)
+    check(not lb["owner_hands_on"] and lb["state"] == "candidate", "a handed-back turn stayed hands-on")
+
+
+def sc_hands_on_auto_stale_retry_then_park(e):
+    """Row 116: a stale heartbeat after an automatic turn retries hands-on once (never a plain converge case); the second
+    parks the case for the next sweep's browser recheck, and it no longer holds the fix phase."""
+    p = e.pipeline()
+    t = time.time()
+    e.core.wj(p.final_file, {"mode": "rounds", "phase": "fix", "fix_started_ts": t - 600})
+    e.lease(p, "A", converge=True, owner_hands_on=True, hands_on_since=t - 400)
+    p.start_auto_handson("A", "test")
+    out = p.release_stale_hands_on(ages={"A": 4000})
+    la = p.lease("A")
+    check([r["action"] for r in out["released"]] == ["retry-hands-on"], f"not retried hands-on: {out}")
+    check(la["owner_hands_on"] and la["state"] == "new" and not la.get("hands_on_released"), f"retry state: {la}")
+    check(p.handson_decision("A")[0] == "dispatch", "retry turn not due")
+    p.start_auto_handson("A", "retry")
+    out = p.release_stale_hands_on(ages={"A": 4000})
+    la, cs = p.lease("A"), p.recheck()["cases"]["A"]
+    check([r["action"] for r in out["released"]] == ["parked"], f"second stale not parked: {out}")
+    check(la["state"] == "landed" and not la["owner_hands_on"] and cs["kind"] == "handson-parked", f"park: {la} {cs}")
+    check(p.fix_wait() is None and e.core.failure_sig(la["last_note"]) is None, "a parked case holds the fix phase or reads as a failure")
+
+
+def sc_hands_on_fix_phase_cap(e):
+    """Row 116: without a coordinator one case never holds the fix phase past cap_s (a simulated run where every turn
+    takes its worst case and fails is parked in time); a case too deep into its clock is parked at once by handson_tick;
+    the clock restarts in a new fix phase."""
+    p = e.pipeline()
+    t0 = time.time()
+    auto = p.cfg["hands_on_auto"]
+    e.core.wj(p.final_file, {"mode": "rounds", "phase": "fix", "fix_started_ts": t0 - 4000})
+    ls = {"state": "new", "attempts": 3, "converge": True, "owner_hands_on": True, "hands_on_since": t0, "handson_clock_since": t0}
+    t, end, parked, turns = t0, None, None, 0
+    while t < t0 + 3 * auto["cap_s"]:
+        if end and t >= end:
+            ls.update(state="retry", auto_handson_active=False, auto_hb_end=t); end = None
+        act, _ = p.handson_decision("S", ls, t)
+        if act == "dispatch":
+            since, n, r = p.handson_clock(ls, t)
+            ls.update(handson_clock_since=since, auto_handson_turns=n + 1, auto_handson_active=True, state="running")
+            end, turns = t + auto["turn_s"], turns + 1
+        elif act == "park":
+            parked = t; break
+        t += 60
+    check(parked is not None and parked - t0 <= auto["cap_s"] and turns >= 1, f"held {parked and (parked - t0) / 60} min, {turns} turns")
+    e.lease(p, "L", converge=True, owner_hands_on=True, state="retry", hands_on_since=t0 - 2600, handson_clock_since=t0 - 2600)
+    check(p.handson_tick(t0)["parked"] == ["L"] and p.lease("L")["state"] == "landed", "a case 43 min into its clock was not parked")
+    e.lease(p, "N", converge=True, owner_hands_on=True, hands_on_since=t0 - 400, handson_clock_since=t0 - 9000, auto_handson_turns=2)
+    e.core.wj(p.final_file, {"mode": "rounds", "phase": "fix", "fix_started_ts": t0 - 600})
+    check(p.handson_clock(p.lease("N"), t0) == (t0, 0, 0) and p.handson_decision("N", None, t0)[0] == "dispatch", "clock did not restart")
+
+
 def sc_writers_by_memory(e):
     p = e.pipeline(writers={"max": 6, "floor_mb": 3500, "per_writer_mb": 1500, "starts_per_wake": 2})
     check(p.writers_allowed(3000, 0) == 0, "below the floor nothing starts")
@@ -456,7 +554,8 @@ SCENARIOS = [sc_convergence_stop, sc_attempt_caps, sc_cannot_reproduce_closes, s
              sc_verify_first, sc_verify_first_verbatim, sc_missing_lease_is_queued, sc_rejudge_speed_pass,
              sc_checker_rules, sc_gate_mechanical, sc_rounds_cycle, sc_later_failure_supersedes_pass,
              sc_converge_stall_never_unverifiable, sc_hands_on_stale_release, sc_writers_by_memory, sc_triage,
-             sc_completion_guard, sc_crash_loop, sc_no_progress, sc_overseer_limits, sc_disk_wire, sc_tsc_slot]
+             sc_completion_guard, sc_crash_loop, sc_no_progress, sc_overseer_limits, sc_disk_wire, sc_tsc_slot,
+             sc_hands_on_auto_dispatch, sc_hands_on_auto_stale_retry_then_park, sc_hands_on_fix_phase_cap]
 # The reusable gate, recheck runner, lane stack, fixture kit and supervision scripts, each against a fake project.
 _kit = load(HERE, "replay_kit_scenarios")
 SCENARIOS += _kit.SCENARIOS

@@ -14,7 +14,10 @@ under strict rate limits. Wires (each earned by an outage, see ../incident-ledge
                    (timed waits, usage-limit backoff, hands-on waits and held failures during a sweep are NOT stalls)
   crash-loop       a pipeline unit failed >= 3 consecutive runs within 10 min with the same traceback fingerprint
                    -> overseer at once, with the traceback tail (one start per fingerprint per 24 h)
-  hands-on-stale   a hands-on lease whose heartbeat is older than 30 min goes back to the pipeline (pipeline_core)
+  hands-on-stale   a hands-on lease whose heartbeat is older than 30 min goes back to the pipeline (pipeline_core); after
+                   an automatic hands-on turn it is retried hands-on once, then parked (incident-ledger row 116)
+  hands-on-cap     a hands-on case with no coordinator whose automatic turns are spent, or that reached the cap, is parked
+                   for the next sweep's browser recheck (Pipeline.handson_tick), so no case holds the fix phase past it
   disk             WSL free space AND the Windows host drive (df inside WSL is the virtual disk, not C:; when C: fills
                    the distro dies). Below a stop line repair writers pause AND the overseer is started: a disk pause
                    is never a silent "expected" state (one run sat paused 6 h on a line set above the real free space)
@@ -163,7 +166,7 @@ def no_progress(state: dict, fp: str, work: dict, inflight: list[str], limit_unt
     elif work.get("next_due_in_s"):
         ps["ts"], ps["why"] = max(ps.get("ts", t), t + work["next_due_in_s"]), "timed wait"
     if work["hands_on_waiting"] and not (work["queued"] or work["at_gate"] or work["awaiting_recheck"]) and work.get("final_phase") != "sweep":
-        ps["ts"], ps["why"] = t, "only hands-on cases remain (waiting for the person repairing them)"
+        ps["ts"], ps["why"] = t, "only hands-on cases remain (waiting for the person repairing them or the automatic hands-on turn; capped)"
     if work["held"] and sweep_live_windows:
         ps["ts"], ps["why"] = t, "failures held until the sweep ends; sweep windows running"
     idle = t - ps.get("ts", t)
@@ -308,6 +311,10 @@ def one_pass(root: Path) -> list[str]:
     rel = p.release_stale_hands_on()
     if rel["released"] or rel["stack_hold_released"]:
         actions.append(f"hands-on-stale: {rel}")
+    # hands-on-cap (parks only; the repair driver dispatches the automatic hands-on turns)
+    tick = p.handson_tick()
+    if tick["parked"]:
+        actions.append(f"hands-on-cap: parked {', '.join(tick['parked'])} for the next sweep's browser recheck")
     # crash-loop, tip-health, no-progress -> overseer
     mem = mem_available_mb()
     limit_until = float(core.rj(sh / "model-limit.json", {}).get("until") or 0)

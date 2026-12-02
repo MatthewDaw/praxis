@@ -18,7 +18,8 @@ State lives under <root>/shared as small JSON files, so a crash or restart resum
                            a decision asked for without a change)
   owner-list.jsonl         the owner-facing list of cases that need a person
   tracked-cases.json       {"cases": [...]} every case the run promised to settle (a regression lease joins it)
-  handson-heartbeat/<case> touched by whoever repairs a hands-on case
+  handson-heartbeat/<case> touched by whoever repairs a hands-on case (a coordinator, or the driver of an automatic
+                           hands-on turn while that turn runs)
   stack-hold.json          {"until"}: automatic writers wait (a hands-on repair owns the verification stack)
   sweep-hold.json          {"until", "why"}: the next sweep waits (e.g. a shared root-cause fix is landing)
   run-complete.json        written only by complete_check() when completion_blockers() is empty
@@ -42,6 +43,10 @@ DEFAULTS = {
     "cannot_reproduce": "close",       # "close": CNR closes the case as passed at once; "recheck": always browser-recheck first
     "writers": {"max": 6, "floor_mb": 3500, "per_writer_mb": 1500, "starts_per_wake": 2},
     "hands_on_stale_s": 1800,
+    # Automatic hands-on turn (incident-ledger row 116): no coordinator heartbeat `after_s` after a case went hands-on
+    # -> the driver dispatches one dedicated hands-on writer turn; at most `turns` per fix phase; without a coordinator a
+    # case never holds the fix phase past `cap_s` (no turn starts that could end later: `turn_s` is a turn's worst case).
+    "hands_on_auto": {"after_s": 300, "turns": 2, "cap_s": 3600, "turn_s": 1320, "coordinator_slack_s": 120},
     "stall_skip_s": 360,               # a sweep check with no progress this long is skipped for this sweep
     "window": {"min": 6, "max": 20},
     "neighbors_per_unit": 1,
@@ -247,10 +252,20 @@ class Pipeline:
         """Hand the case to a hands-on repair: no automatic writer dispatches it while its heartbeat is fresh; with no
         heartbeat for hands_on_stale_s it returns to the pipeline as a converge lease (release_stale_hands_on)."""
         lease = self.lease(case)
+        since, turns, retries = self.handson_clock(lease, now())
         lease.update(owner_hands_on=True, converge=True, state="new", hands_on_since=now(), escalated=why[:300],
-                     escalations=int(lease.get("escalations") or 0) + 1, last_note=f"hands-on: {why}"[:200])
+                     escalations=int(lease.get("escalations") or 0) + 1, handson_failure=str(lease.get("last_note") or "")[:400],
+                     last_note=f"hands-on: {why}"[:200], handson_clock_since=since, auto_handson_turns=turns,
+                     auto_handson_stale_retries=retries, auto_handson_active=False)
         self.save_lease(case, lease)
-        append_jsonl(self.handson_queue, {"ts": now(), "case": case, "why": why[:600]})
+        res = (self.handoff(case).get("case") or {}).get("result") or {}
+        # A hands-on handoff note for whoever takes the case, never an owner question (those need a product-choice claim).
+        detail = (f"hands-on handoff: {why[:300]}. Failure signatures: {' | '.join(str(x)[:120] for x in (lease.get('fail_sigs') or [])[-2:])}. "
+                  f"Replay the recheck verbatim: {res.get('route') or 'the reported page'} as {res.get('role') or 'the audited role'} "
+                  f"({res.get('viewport') or 'recorded viewport'}), expected: {str(res.get('expected') or 'see the handoff')[:200]}. Find the "
+                  f"product defect instead of repeating the prior approach; an automatic hands-on turn starts if no coordinator "
+                  f"heartbeat appears within {self.cfg['hands_on_auto']['after_s'] // 60} min.")
+        append_jsonl(self.handson_queue, {"ts": now(), "case": case, "why": why[:600], "detail": detail[:900]})
         append_jsonl(self.converge_log, {"ts": now(), "case": case, "event": "escalated-hands-on", "why": why[:200]})
         return f"hands-on: {why}"
 
@@ -391,13 +406,151 @@ class Pipeline:
         return reasons
 
     # ---- hands-on repairs -------------------------------------------------------------------------
-    def heartbeat_age(self, case: str, t: float | None = None) -> float:
-        """Seconds since the hands-on heartbeat; with none ever written, since the lease went hands-on (or the epoch)."""
+    def heartbeat_age(self, case: str, t: float | None = None, lease: dict | None = None) -> float:
+        """Seconds since the hands-on heartbeat or since the lease went hands-on, whichever is later (a heartbeat left over
+        from an earlier hands-on cycle must not make a fresh escalation look stale at once)."""
         t = t or now()
+        lease = self.lease(case) if lease is None else lease
         try:
-            return t - (self.heartbeats / case).stat().st_mtime
+            last = (self.heartbeats / case).stat().st_mtime
         except OSError:
-            return t - float(self.lease(case).get("hands_on_since") or 0)
+            last = 0.0
+        return t - max(last, float(lease.get("hands_on_since") or 0))
+
+    # ---- automatic hands-on turns (incident-ledger row 116) ----------------------------------------
+    # A case escalated hands-on with nobody to take it used to cycle: no heartbeat -> released as a converge case after
+    # hands_on_stale_s -> the writer fails the same way -> hands-on again (one case held a fix phase for 2.5 h). Now the
+    # driver dispatches one dedicated hands-on turn (prompts/handson-turn.md) that keeps the heartbeat itself; a stale
+    # release after such a turn retries hands-on once, then parks the case for the next sweep's browser recheck.
+    def coordinator_age(self, case: str, lease: dict, t: float | None = None) -> float | None:
+        """Seconds since a COORDINATOR heartbeat, or None when none was written since the case went hands-on. The
+        automatic turn writes the same file: nothing during one, or up to its end (auto_hb_end), counts."""
+        t = t or now()
+        if lease.get("auto_handson_active"):
+            return None
+        try:
+            m = (self.heartbeats / case).stat().st_mtime
+        except OSError:
+            return None
+        slack = self.cfg["hands_on_auto"]["coordinator_slack_s"]
+        if m <= max(float(lease.get("hands_on_since") or 0) - slack, float(lease.get("auto_hb_end") or 0)):
+            return None
+        return max(0.0, t - m)
+
+    def handson_clock(self, lease: dict, t: float) -> tuple[float, int, int]:
+        """(clock start, automatic turns, stale retries). The clock restarts once per fix phase (final-pass.json
+        fix_started_ts), so a case that comes back hands-on within the same fix phase keeps its spent time and turns."""
+        fs = float(self.final().get("fix_started_ts") or 0)
+        s = float(lease.get("handson_clock_since") or 0)
+        if not s or s < fs or t - s > 4 * self.cfg["hands_on_auto"]["cap_s"]:
+            return t, 0, 0
+        return s, int(lease.get("auto_handson_turns") or 0), int(lease.get("auto_handson_stale_retries") or 0)
+
+    def handson_decision(self, case: str, lease: dict | None = None, t: float | None = None) -> tuple[str, str]:
+        """("none"|"coordinator"|"busy"|"wait"|"dispatch"|"park", why) for one lease. Read-only.
+        coordinator: a fresh coordinator heartbeat -> its case; never dispatched or parked. busy: an automatic turn runs,
+        or the case is at the gate / landed. dispatch: no coordinator heartbeat `after_s` after the case went hands-on, or
+        the retry turn is due. park: the turns are spent, or no turn can still end within `cap_s` of the clock start."""
+        t = t or now()
+        lease = self.lease(case) if lease is None else lease
+        auto = self.cfg["hands_on_auto"]
+        if not lease.get("owner_hands_on"):
+            return "none", ""
+        ca = self.coordinator_age(case, lease, t)
+        if ca is not None and ca < self.cfg["hands_on_stale_s"]:
+            return "coordinator", f"coordinator heartbeat {int(ca // 60)} min old"
+        if lease.get("auto_handson_active") or lease.get("state") not in ("new", "retry"):
+            return "busy", f"state {lease.get('state')}"
+        since, turns, _ = self.handson_clock(lease, t)
+        if turns >= auto["turns"]:
+            return "park", f"{turns} automatic hands-on turns did not land it"
+        if t - since + auto["turn_s"] > auto["cap_s"]:
+            return "park", f"hands-on {int((t - since) // 60)} min without a coordinator; no turn can end within the {auto['cap_s'] // 60}-min cap"
+        if turns == 0:
+            waited = t - max(float(lease.get("hands_on_since") or since), float(lease.get("auto_hb_end") or 0))
+            if waited < auto["after_s"]:
+                return "wait", f"waiting for a coordinator heartbeat ({int(waited)} s of {auto['after_s']} s)"
+            return "dispatch", f"no coordinator heartbeat {int(waited // 60)} min after the case went hands-on"
+        return "dispatch", f"automatic hands-on retry (turn {turns + 1} of {auto['turns']})"
+
+    def handson_tick(self, t: float | None = None, alive: set | frozenset = frozenset()) -> dict:
+        """One pass over hands-on leases: park every case due for it (the cap holds whatever blocks writers), and return
+        the cases due for an automatic hands-on turn. The repair driver calls it every wake, then for each case in
+        "dispatch" (after its own memory/slot/hold checks): start_auto_handson -> run the turn with prompts/handson-turn.md
+        while touching the heartbeat -> on_writer_result -> auto_handson_turn_end. `alive`: cases with a live worker."""
+        t = t or now()
+        out = {"dispatch": [], "parked": [], "decisions": {}}
+        for case, lease in self.all_leases().items():
+            if not lease.get("owner_hands_on") or case in alive:
+                continue
+            act, why = self.handson_decision(case, lease, t)
+            out["decisions"][case] = [act, why]
+            if act == "park":
+                self.park_hands_on(case, why)
+                out["parked"].append(case)
+            elif act == "dispatch":
+                out["dispatch"].append(case)
+        return out
+
+    def start_auto_handson(self, case: str, why: str = "", t: float | None = None) -> dict:
+        """Mark the lease as running an automatic hands-on turn (state running; the turn's driver keeps the heartbeat)."""
+        t = t or now()
+        lease = self.lease(case)
+        since, turns, retries = self.handson_clock(lease, t)
+        lease.update(handson_clock_since=since, auto_handson_turns=turns + 1, auto_handson_stale_retries=retries,
+                     auto_handson_active=True, auto_handson_started=t, state="running", started=t)
+        self.save_lease(case, lease)
+        append_jsonl(self.converge_log, {"ts": t, "case": case, "event": "auto-hands-on-dispatch", "turn": turns + 1, "why": why[:200]})
+        return lease
+
+    def auto_handson_turn_end(self, case: str, t: float | None = None) -> dict:
+        """Call when an automatic hands-on turn ends (any outcome, after on_writer_result). Its heartbeats stop counting;
+        a turn that handed the case back (candidate, routed to a recheck, closed) ends the hands-on state. The clock and
+        turn count stay for this fix phase."""
+        t = t or now()
+        lease = self.lease(case)
+        if not lease.get("auto_handson_active"):
+            return lease
+        lease.update(auto_handson_active=False, auto_hb_end=t)
+        if lease.get("state") == "running":
+            lease.update(state="retry", next_at=t + 60)   # the turn died before a result: the next decision retries or parks
+        if lease.get("state") not in ("new", "retry"):
+            lease["owner_hands_on"] = False
+            append_jsonl(self.converge_log, {"ts": t, "case": case, "event": "auto-hands-on-handed-back", "state": lease.get("state")})
+        self.save_lease(case, lease)
+        return lease
+
+    def park_hands_on(self, case: str, why: str) -> None:
+        """No coordinator, the automatic turns spent or the cap reached: the case leaves the fix phase and goes to the
+        next sweep's browser recheck on the tip (pass closes it; fail requeues it as a converge case, fresh clock)."""
+        t = now()
+        lease = self.lease(case)
+        lease.update(state="landed", owner_hands_on=False, auto_handson_active=False, converge=True, handson_parked=t,
+                     handson_parks=int(lease.get("handson_parks") or 0) + 1,
+                     last_note=f"hands-on parked ({why}); the next sweep's browser recheck decides it"[:200])
+        self.save_lease(case, lease)
+        self.set_recheck(case, state="landed", kind="handson-parked", landed_ts=t, note=why[:300])
+        self.decide(case, "recheck-without-change", route="handson-parked", reasons=[why[:300]])
+        append_jsonl(self.handson_queue, {"ts": t, "case": case, "why": "hands-on parked: no coordinator; automatic turns spent or cap reached", "detail": why[:900]})
+        append_jsonl(self.converge_log, {"ts": t, "case": case, "event": "hands-on-parked", "why": why[:200]})
+
+    def handson_prompt(self, case: str, wip_refs: list[str] | None = None) -> str:
+        """prompts/handson-turn.md for an automatic hands-on turn (appended to the worker rules): both failure
+        signatures, the last failure, the case's unverified WIP refs and the recheck to replay verbatim."""
+        lease = self.lease(case)
+        fields = {"case": case, "fail_sigs": " | ".join(str(x) for x in (lease.get("fail_sigs") or [])[-2:]) or "(not recorded)",
+                  "last_failure": str(lease.get("handson_failure") or lease.get("last_note") or "")[:400],
+                  "wip_refs": " ".join(wip_refs or []) or "(none)", "recheck": json.dumps(recheck_steps(self.handoff(case)))[:3000]}
+        text = (Path(__file__).resolve().parent / "prompts" / "handson-turn.md").read_text()
+        return re.sub(r"\{(" + "|".join(fields) + r")\}", lambda m: fields[m.group(1)], text)
+
+    def retry_hands_on(self, case: str, lease: dict, why: str, t: float) -> None:
+        """A stale heartbeat after an automatic turn (the turn died): hands-on again, not a plain converge case."""
+        lease.update(owner_hands_on=True, hands_on_since=t, auto_handson_active=False, auto_hb_end=t, state="new",
+                     auto_handson_stale_retries=int(lease.get("auto_handson_stale_retries") or 0) + 1,
+                     last_note=f"hands-on {why}; automatic hands-on turn retried"[:200])
+        self.save_lease(case, lease)
+        append_jsonl(self.converge_log, {"ts": t, "case": case, "event": "auto-hands-on-stale-retry", "why": why[:200]})
 
     def stack_held(self, t: float | None = None) -> bool:
         hold = rj(self.stack_hold, {})
@@ -405,22 +558,34 @@ class Pipeline:
 
     def release_stale_hands_on(self, t: float | None = None, ages: dict | None = None, dry: bool = False) -> dict:
         """Watchdog wire hands-on-stale: a hands-on lease waiting in new/retry whose heartbeat is older than the limit
-        goes to the pipeline as a converge lease (verify-first writer, no cap). With no fresh heartbeat left, the stack
-        hold is released too. ages={case: seconds} simulates heartbeat ages."""
+        goes to the pipeline as a converge lease (verify-first writer, no cap; action "released"). After an automatic
+        hands-on turn (it keeps the heartbeat, so stale means it died) the case is retried hands-on once
+        ("retry-hands-on"), then parked ("parked"). With no fresh heartbeat left, the stack hold is released too.
+        ages={case: seconds} simulates heartbeat ages."""
         t = t or now()
         limit = self.cfg["hands_on_stale_s"]
         released, fresh = [], []
         for case, lease in self.all_leases().items():
             if not lease.get("owner_hands_on"):
                 continue
-            age = (ages or {}).get(case, self.heartbeat_age(case, t))
+            age = (ages or {}).get(case, self.heartbeat_age(case, t, lease))
             if age < limit:
                 fresh.append(case)
                 continue
-            if lease.get("state") not in ("new", "retry"):
+            running_auto = lease.get("auto_handson_active") and lease.get("state") == "running"
+            if lease.get("state") not in ("new", "retry") and not running_auto:
                 continue
-            released.append({"case": case, "age_min": round(age / 60, 1)})
-            if not dry:
+            _, turns, retries = self.handson_clock(lease, t)
+            action = ("retry-hands-on" if retries < 1 else "parked") if (turns or lease.get("auto_handson_active")) else "released"
+            released.append({"case": case, "age_min": round(age / 60, 1), "action": action})
+            if dry:
+                continue
+            why = f"heartbeat {int(age // 60)} min old"
+            if action == "retry-hands-on":
+                self.retry_hands_on(case, lease, why + " after an automatic hands-on turn", t)
+            elif action == "parked":
+                self.park_hands_on(case, why + " after the automatic hands-on retry")
+            else:
                 lease.update(owner_hands_on=False, converge=True, hands_on_released=t, pre_release_note=lease.get("last_note"),
                              last_note=f"hands-on heartbeat {int(age // 60)} min old; released to the pipeline")
                 self.save_lease(case, lease)
@@ -805,6 +970,7 @@ def main(argv=None) -> int:
     sub.add_parser("complete-check")
     rel = sub.add_parser("release-hands-on")
     rel.add_argument("--dry-run", action="store_true")
+    sub.add_parser("handson-plan", help="what the driver would do with each hands-on lease now (read-only)")
     rej = sub.add_parser("rejudge-speed", help="close a speed failure whose every measured load is within the page's target")
     rej.add_argument("case")
     rej.add_argument("--loads", type=float, nargs="+", required=True, help="measured content-ready loads, seconds")
@@ -817,6 +983,10 @@ def main(argv=None) -> int:
         print(f"closed as passed: {why}" if why else "not re-judged (no target for the route, or a load over it)")
     elif args.cmd == "checker-rules":
         print(p.checker_rules())
+    elif args.cmd == "handson-plan":
+        for case, lease in p.all_leases().items():
+            if lease.get("owner_hands_on"):
+                print(case, *p.handson_decision(case, lease), sep="\t")
     elif args.cmd == "status":
         print("\n".join(p.status_lines()))
     elif args.cmd == "blockers":
