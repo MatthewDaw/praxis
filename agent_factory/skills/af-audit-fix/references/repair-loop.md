@@ -14,7 +14,7 @@ code in `durable-runner-template/pipeline_core.py`; this file explains them. Ver
 | Writers claimed "already fixed" or "could not reproduce" because their verification stack was broken (API down 9 h, sign-in 500) | The repair verification stack has an API monitor and a gap-restart; the worker prompt tells writers to report a broken stack as infrastructure, not as could-not-reproduce |
 | Could-not-reproduce claims were rejected and requeued over and over (181 rejected no-change claims; 141 of 202 "fixed by an unlanded commit" claims named a commit that had already landed) | Owner rule: could not reproduce = passed. A first no-change result closes the case at once (no recheck, no attempt, not on the owner list). Inside the convergence loop it goes straight to a browser recheck on the tip: pass closes it, failure requeues it with "THE FAILURE REPRODUCES ON THE TIP" |
 | Test-only "fixes" landed or looped | The gate rejects a test-only change unless it carries a `no_change_proof`; the writer prompt says a product change is required |
-| Workers fixed the wrong dialog because nobody ran the real check before landing | Verify first: a writer runs the case's own recheck steps in a real browser on its patched build and attaches passing `recheck_evidence`; without it the attempt is not submitted |
+| Workers fixed the wrong dialog because nobody ran the real check before landing | Verify first, verbatim: a writer replays the handoff's failing result (same role and viewport, every step in order, the whole expected text) in a real browser on its patched build and attaches matching `recheck_evidence`; without it the attempt is not submitted (rule below) |
 | Silent attempt caps: 100 cases marked "unfixable" after one attempt; cases "exhausted" with no question for anyone | Convergence rule instead of caps: no attempt cap, but the same failure signature twice stops the case with a concrete owner question (needs-design + owner list). `af_audit_fix resolve --kind owner_question` refuses a question without two matching failures |
 | Owner decisions lived only in chat, so writers and the reviewer kept re-litigating them | `owner-rules.md` (one dated bullet per decision) is pasted into the writer prompt AND the reviewer prompt; an outdated test assertion the owner overruled is named exactly in the case handoff so the gate allows that one line |
 | Hands-on repairs (a person or a coordinator agent fixing a hard case) and automatic writers collided on the shared stack | Hands-on leases: no automatic writer, no cap, a heartbeat file; a stack hold keeps writers off the verification stack while the hands-on repair owns it; the watchdog releases a hands-on lease whose heartbeat is 30 min stale back to the pipeline |
@@ -23,6 +23,28 @@ code in `durable-runner-template/pipeline_core.py`; this file explains them. Ver
 | Old failures were repaired that already passed on the current tip | Triage sweep before repairing old failures: queued cases that never had a repair land are first checked on the current tip; passing ones close, failing ones are repaired with fresh evidence |
 | A new feature slice landed code that tsc accepted but the runtime could not load; every stack died | The worker prompt and the gate both run a boot check of the runtime the way the stacks start it (see review-and-verification.md) |
 | Workers wanted migrations and were forbidden; real fixes could not land | Migrations are allowed when additive only (new tables, nullable or defaulted columns), declared in result.json, with a migration test, one migration case in flight at a time; the gate rejects destructive SQL and edits of existing migrations |
+
+## Verify first, verbatim (owner 2026-12-01)
+
+Before a repair goes to the landing gate, the worker replays the RECHECK'S OWN steps in a real browser on the
+patched build: the same role and viewport as the failing result in the fix handoff, every step of that result
+copied verbatim and performed in order (model-selection lines excepted), judged against the whole expected text
+(every clause: persistence, repeat saves, two-tab last-write-wins, inline validation, timing), not only the item
+the worker changed. The evidence goes in `result.json` as `recheck_evidence {role, viewport, steps: [{step,
+observed}], expected, passed, evidence: [file paths]}` and the gate refuses a product change whose evidence does
+not match the handoff's role, viewport, steps and expected text. Timing clauses pass the replay only at 75% of the
+target or less, measured over at least 3 loads, because the recheck runs on loaded stacks. A case whose browser
+replay still fails a clause is fixed further or the clause is split off; it is never submitted as passed. This
+applies to hands-on repairs too. Details in `review-and-verification.md`.
+
+## No-change results and regressions
+
+- A no-change or cannot-reproduce result on a convergence case is routed to a browser recheck on the tip (pass
+  closes it as passed; fail requeues it with the fresh evidence and a "the failure reproduces" note), never
+  rejected and requeued blind.
+- A neighbor check that fails in a sweep always produces a lease, treated as a suspected regression of the landed
+  repairs in its unit, even when the check had no lease before. A missing lease is fresh and always queued; it
+  never reads as state `new` already in the pipeline.
 
 ## Lease states
 

@@ -32,6 +32,7 @@ browser verification (rechecks and the final pass). The faster design below is t
 | Reviewer rejected fixes the owner's policy allows; vague reasons sent the case back for a whole new attempt; multiple review rounds | The reviewer gets `owner-rules.md` and must name a concrete fixable reason; a fixable rejection gets ONE review-fix turn in place (same branch, only the diff's files and tests), then the mechanical checks re-run with no second review round |
 | No-change claims argued at the gate (184 no-change reviewer rejections) | No-change never goes to the reviewer: could-not-reproduce closes as passed; inside the loop it goes to a browser recheck on the tip |
 | Verification happened only after landing, so wrong fixes landed and failed their recheck | Verify first: the writer's own browser run of the case's recheck steps on the patched build is required before the candidate exists |
+| Hands-on repairs verified only the item they changed, landed, then failed the sweep's whole-scenario replay; a timing passed on an idle stack and failed on a loaded one | Verify first is verbatim: the handoff's role, viewport, every step and the whole expected text, checked by the gate; timing must reach 75% of the target over 3+ loads (below) |
 | The gate was stopped mid-case by a time limit and orphaned a review-fix edit | Limits never stop the gate while one of its child checks runs; the long-lived gate is restarted only between cases |
 | A landed change that tsc accepted could not load under the runtime (constructor parameter properties under Node strip-only TypeScript); all stacks died, 3 hours idle | Gate step "boot check": every changed runtime file and the boot import graph must load the way the stacks run it; the recheck runner HOLDs on an unloadable tip; the tip-health wire starts the overseer, which fixes it itself (runbook pattern 9) |
 | Recheck turns stalled ("no progress for 6 min") and held a whole batch | Stall skip: a check with no progress for 6 min is skipped for this sweep (turn stopped), counted as a stall, retried next sweep; the second stall settles an ordinary case unverifiable (never a converge or hands-on case) |
@@ -44,12 +45,44 @@ browser verification (rechecks and the final pass). The faster design below is t
 
 1. Static: scope (files, lines, packages, allowed paths), product + test present (test-only only with a
    `no_change_proof`), no weakening patterns, owner-sanctioned assertion edits only, spelling and copy rules.
+   A product change without `recheck_evidence` that matches the handoff's failing result (role, viewport, steps,
+   expected text) is refused here (`autoland.recheck_evidence_ok`), before any test runs.
 2. Regression proof: product change reverted, at least one changed test fails on an assertion; with the change,
    all changed tests pass.
 3. Typecheck of touched packages (slot-limited), `related` tests with baseline compare, boot check.
 4. Reviewer (one round), then review-fix in place on a fixable rejection, then steps 1-3 again.
 5. Land under the landing lock; slot 2 publishes by fast-forward or a clean replay onto a moved tip, otherwise
    hands the candidate back to slot 1 with nothing charged.
+
+## Verify first, verbatim (owner 2026-12-01)
+
+Before a repair goes to the landing gate, the worker replays the RECHECK'S OWN steps in a real browser on the
+patched build:
+
+- The same role and viewport as the failing result in the fix handoff.
+- Every step of that result copied verbatim and performed in order (model-selection lines excepted).
+- Judged against the whole expected text, every clause (persistence, repeat saves, two-tab last-write-wins,
+  inline validation, timing), not only the item the worker changed.
+
+The evidence goes in `result.json`:
+
+```json
+"recheck_evidence": {
+  "role": "...", "viewport": "...",
+  "steps": [{"step": "<verbatim step>", "observed": "..."}],
+  "expected": "<verbatim expected text>",
+  "passed": true,
+  "evidence": ["<file path>", "..."]
+}
+```
+
+The gate refuses a product change whose evidence does not match the handoff's role, viewport, steps and expected
+text. Timing clauses pass the replay only at 75% of the target or less, measured over at least 3 loads, because the
+recheck runs on loaded stacks. A case whose browser replay still fails a clause is fixed further or the clause is
+split off; it is never submitted as passed.
+
+Why: in the 2026-12-01 run four hands-on repairs were browser-verified only on the item they repaired, landed, and
+then failed the final-pass sweep, which replays the whole scenario (incident ledger rows 111-112).
 
 ## Verification rules
 

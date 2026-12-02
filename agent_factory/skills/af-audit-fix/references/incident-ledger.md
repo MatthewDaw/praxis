@@ -1,12 +1,13 @@
 # Incident ledger
 
 One row per distinct problem that slowed, blocked or killed an audit run, from the first site audits (Oct 2026)
-through the 2026-11-28 run. Every row names where the fix lives NOW and what enforces it. A fix that lived only in
+through the 2026-12-01 final pass. Every row names where the fix lives NOW and what enforces it. A fix that lived only in
 one run's `bin/`, in an operator's hands or in a memory note does not count; those were ported here.
 
 Sources: S1 = Oct 28-Nov 10 release and e2e audits; S2 = Nov 16-20 factory builds and parity audit; S3 = Nov 21
 overnight audit (772 scenarios); S4 = Nov 24 permissions workflow; S5 = Nov 25 durable Codex audit (`993b78598d2c`);
 S6 = the 2026-11-28 run (`mvpvu-audit-1128`: ops-notes, repair-review, overseer and watchdog logs, decisions).
+S7 = 2026-12-01, the same run's final-pass sweep.
 
 Where: `P0` phase0-harness-and-fixtures.md, `DIS` discovery.md, `RL` repair-loop.md, `RV` review-and-verification.md,
 `FP` final-pass-and-close.md, `DLR` durable-local-runner.md, `SK` SKILL.md, `T/<file>` durable-runner-template file,
@@ -160,3 +161,10 @@ possible or one would be wrong).
 | 108 | Owner changes lost in a branch consolidation | S3 | Merge practice, not audit | Land through one gate; never hand-merge (row 70) |
 | 109 | All lane APIs went down at once once; trigger never found | S6 | Not reproducible | listener-missing remedy restarts; a repeat starts the overseer via no-progress (row 32) |
 | 110 | Escalation agent died mid-run with no report | S6 | Not reproducible | overseer.sh ALERTs on a missing report (row 97) |
+
+## Verify-first and regression leases (S7 = 2026-12-01, `mvpvu-audit-1128` final pass)
+
+| # | Symptom | When | Root cause | Permanent fix | Where | Enforced by |
+|---|---|---|---|---|---|---|
+| 111 | Four hands-on repairs (H1-S-add-event, H2-J-accept-decline-registration, H2-S-exempt-person-archive, H2-U-messages-compose-M) landed after a browser check of the item they repaired, then failed the final-pass sweep, which replays the whole scenario: a disabled Add button never marked the field touched; fixture registrations never appeared (no browser check at all); the restore path was untested; a timing of 1.1-1.7 s on the idle repair stack measured 2.04-2.28 s on a loaded recheck lane against 2 s | S7 | Verify-first checked the changed item, not the recheck's own steps and expected text; timing had no load margin | Verify first, verbatim: replay the handoff's role, viewport, every step and the whole expected text; `recheck_evidence` must match the handoff; timing passes at 75% of the target or less over 3+ loads | RV, RL | The run's gate `autoland.recheck_evidence_ok` (evidence vs the handoff); NOT yet ported to T/pipeline_core.py, whose check covers passed/steps/evidence only |
+| 112 | A failed neighbor check with no lease was reported "already in the repair pipeline (new/None)" and never repaired | S7 | A missing lease read as state `new` | A missing lease is fresh and always queued; a failing neighbor always produces a lease as a suspected regression of its unit's landed repairs | RL | The run's sweep harvest; NOT yet ported to T/pipeline_core.py (DOC until then) |
