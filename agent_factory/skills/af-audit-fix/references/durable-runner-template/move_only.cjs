@@ -122,7 +122,7 @@ const fileKey = f => f.replace(/\.(tsx?|jsx?|mjs|cjs)$/, '').replace(/\/index$/,
 // per-file model: movable decls, fixed statements (text, in order), import bindings, re-export bindings
 function model(f, text) {
   const sf = parse(f, text);
-  const m = { decls: [], fixed: [], imports: new Set(), reexports: new Set(), starFrom: new Set() };
+  const m = { decls: [], fixed: [], imports: new Set(), reexports: new Set(), starFrom: new Set(), exports: new Set() };
   const imp = new Set();   // local names this file imports (value reads of these are inert)
   for (const s of sf.statements) if (ts.isImportDeclaration(s) && s.importClause && !s.importClause.isTypeOnly) {
     const c = s.importClause, nb = c.namedBindings;
@@ -131,6 +131,13 @@ function model(f, text) {
     if (nb && ts.isNamedImports(nb)) nb.elements.forEach(e => imp.add(e.name.text));
   }
   for (const s of sf.statements) {
+    if (hasMod(s, K.ExportKeyword)) {   // the public surface of the file: every name another module can import from it
+      if (hasMod(s, K.DefaultKeyword)) m.exports.add('default');
+      else if (ts.isVariableStatement(s)) s.declarationList.declarations.forEach(d => ts.isIdentifier(d.name) && m.exports.add(d.name.text));
+      else if (s.name) m.exports.add(s.name.text);
+    }
+    if (ts.isExportAssignment(s)) m.exports.add('default');
+    if (ts.isExportDeclaration(s) && s.exportClause && ts.isNamedExports(s.exportClause)) s.exportClause.elements.forEach(e => m.exports.add(e.name.text));
     if (ts.isImportDeclaration(s)) {
       if (!s.importClause) { m.fixed.push('bare:' + s.getText(sf)); continue; }
       const c = s.importClause, from = modKey(f, s.moduleSpecifier.text);
@@ -205,6 +212,14 @@ function commitDelta(parent, commit) {
     if (JSON.stringify(bm.fixed) !== JSON.stringify(cm.fixed)) bad(`${f}: a non-movable statement (call, let/var, evaluated initializer, default export, bare import) changed, moved or was reordered`);
   }
   for (const [f, bm] of baseM) if (!candM.has(f) && bm.fixed.length) bad(`${f}: deleted but held ${bm.fixed.length} non-movable statement(s)`);
+  // 2b. the public surface of every surviving file is unchanged: each name the base file exported is still exported by it (a moved declaration is re-exported)
+  for (const [f, bm] of baseM) {
+    const cm = candM.get(f);
+    if (!cm) { if (bm.exports.size) bad(`${f}: deleted but exported ${[...bm.exports].slice(0, 3).join(', ')}`); continue; }
+    const covered = n => [...cm.starFrom].some(from => movedNamesByFile.get(from.replace(/\|ns$/, ''))?.has(n));
+    const lost = [...bm.exports].filter(n => !cm.exports.has(n) && !covered(n));
+    if (lost.length) bad(`${f}: no longer exports ${lost.slice(0, 5).join(', ')}${lost.length > 5 ? ` (+${lost.length - 5})` : ''}: other modules import them from here (re-export the moved declarations)`);
+  }
   // 3. imports and re-exports: nothing is rewired to a different implementation
   const baseImports = new Set(), baseRe = new Set();
   for (const m of baseM.values()) { m.imports.forEach(x => baseImports.add(x)); m.reexports.forEach(x => baseRe.add(x)); }

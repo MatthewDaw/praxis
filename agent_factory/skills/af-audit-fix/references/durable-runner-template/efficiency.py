@@ -4,7 +4,8 @@ debt-campaign/efficiency.py; the driver wires it as `python3 campaign.py efficie
 `efficiency.run(<driver module>, windows, as_json, flags_only)`. The driver module must expose: load_state(), C (campaign dir), LOG (campaign log path),
 SH (shared dir), CONCURRENCY, RESERVED_LANES, lane_holders(st). State layout it reads: state["items"][id] with kind, turns[] (n, started, ended, outcome,
 result_status, summary, gates, fu_chunk, chunk, dir), chunks[] / fu_chunks[] / open_chunk, plus cleanup-ledger.jsonl, capacity.jsonl (one row per
-driver tick: ts, mem, running, ready, waiting), engine/events.jsonl and each turn dir's gate-timings.jsonl (gate_order.py).
+driver tick: ts, mem, running, ready, waiting), engine/events.jsonl and each turn dir's gate-timings.jsonl (gate_order.py). A turn whose result_status contains
+"waiting" (model released while supervised gates run) is a continuation, not a non-landing turn.
 (2026-12-03, owner: "make sure the watch dog picks up on ideas like that so that next time I ask there won't be any obvious ways to speed it up").
 
 The doctor reads this every run. Two layers:
@@ -79,6 +80,8 @@ def minutes(turn, now):
 def outcome_of(turn):
     if turn.get("outcome") == "running":
         return "running"
+    if "waiting" in str(turn.get("result_status") or "").lower():
+        return "waiting"   # the model was released while supervised gates run (a continuation follows): neither a landing nor waste
     if landed(turn):
         return "landed"
     rs = str(turn.get("result_status") or "").lower()
@@ -181,33 +184,53 @@ def analyze(d, window_s, now):
             b["minutes"] += minutes(t, now)
             b["mix"][oc] += 1
             b["landed"] += oc == "landed"
-    # revert / failure reasons: ledger rows (chunk outcomes) and turn summaries of failed turns
+    # A failed attempt appears in BOTH the chunk ledger and its turn. Count
+    # canonical chunk outcomes once; retain independent attempts with identical
+    # wording and failures that have no chunk ledger entry.
+    recorded_chunks = set()
+    recorded_turns = set()
     for r in d["ledger"]:
+        if float(r.get("ts") or 0) < since:
+            continue
         if r.get("outcome") in ("reverted", "abandoned") and r.get("reason"):
+            chunk_id = (str(r["item"]).split("/")[0], r.get("n"))
+            if chunk_id[1] is not None:
+                if chunk_id in recorded_chunks:
+                    continue
+                recorded_chunks.add(chunk_id)
+                candidates = [t for t in turns if (t['item'], t.get('chunk')) == chunk_id
+                              and outcome_of(t) in ('failed', 'reverted')
+                              and stem(t.get('summary')) == stem(r['reason'])
+                              and float(t.get('ended') or now) <= float(r['ts']) + 5]
+                if candidates:
+                    closing = max(candidates, key=lambda t: (float(t.get('ended') or now), t['n']))
+                    recorded_turns.add((closing['item'], closing['n']))
             k = str(r["item"]).split("/")[0].replace("cleanup-", "")
             by_kind[k]["reasons"].append(r["reason"])
             by_item[str(r["item"]).split("/")[0]]["reasons"].append(r["reason"])
     for t in turns:
         if outcome_of(t) in ("failed", "reverted") and t.get("summary"):
+            if (t["item"], t["n"]) in recorded_turns:
+                continue
             by_item[t["item"]]["reasons"].append(t["summary"])
             by_kind[chunk_kind(t["item"], t["item_kind"], t)]["reasons"].append(t["summary"])
     for tbl, name in ((by_item, "by_item"), (by_kind, "by_kind")):
         for key, b in sorted(tbl.items()):
-            n = b["turns"]
-            non = n - b["landed"]
+            n = b["turns"] - b["mix"]["waiting"]   # a turn that only handed its gates to the driver is a continuation, not a non-landing turn
+            non = n - b["landed"] - b["mix"]["running"]
             causes = collections.Counter(cause_of(r) for r in b["reasons"])
             stems = collections.Counter(stem(r) for r in b["reasons"])
             rep[name][key] = {"turns": n, "minutes": round(b["minutes"]), "avg_min": round(b["minutes"] / n, 1) if n else 0,
                               "mix": dict(b["mix"]), "landed": b["landed"], "min_per_landing": round(b["minutes"] / b["landed"], 1) if b["landed"] else None,
-                              "nonlanding_pct": round(100 * non / n) if n else 0,
-                              "revert_or_fail_rate_pct": round(100 * (b["mix"]["reverted"] + b["mix"]["failed"]) / n) if n else 0,
+                              "nonlanding_pct": round(100 * non / max(1, n - b["mix"]["running"])) if n else 0,
+                              "revert_or_fail_rate_pct": round(100 * (b["mix"]["reverted"] + b["mix"]["failed"]) / max(1, n)) if n else 0,
                               "top_reasons": [(c, k) for c, k in causes.most_common(3)], "top_stems": [(s, k) for s, k in stems.most_common(2) if k >= 2]}
     # --- flags: per kind and per item
     for tbl_name, tbl in (("kind", rep["by_kind"]), ("item", rep["by_item"])):
         for key, r in tbl.items():
             if tbl_name == "item" and key.startswith("cleanup-"):
                 continue   # a cleanup item IS its chunk kind: flagged once, at kind level
-            if r["turns"] >= 3 and r["nonlanding_pct"] >= 50 and r["minutes"] >= 20:
+            if r["turns"] - r["mix"].get("waiting", 0) >= 3 and r["nonlanding_pct"] >= 50 and r["minutes"] >= 20:
                 flags.append(f"FLAG NONLANDING [{wl}] {tbl_name} {key}: {r['nonlanding_pct']}% of {r['turns']} turns did not land ({r['minutes']} min, mix {r['mix']}) "
                              f"-> fix: selection|gate|scope (top causes {r['top_reasons'] or 'none recorded'})")
             if r["turns"] >= 2 and r["avg_min"] > 45:
@@ -307,12 +330,17 @@ def analyze(d, window_s, now):
             hit = [p for p in fa for q in fb if p.startswith(q) or q.startswith(p)]
             if hit:
                 ov.append(f"{a['item']} c{a['n']} and {b['item']} c{b['n']} both held {hit[0]}")
-    waits = sum(1 for _, msg in d["logs"] if "files overlap with" in msg)
-    rep["overlap"] = {"concurrent_chunks_sharing_files": ov[:8], "turns_waited_on_overlap": waits}
+    pairs = collections.Counter()
+    for _, msg in d["logs"]:
+        m = re.search(r"plan: (\S+) waits: files overlap with (?:running |holding |Mac-held )?(\S+)", msg)
+        if m:
+            pairs[f"{m.group(1)} behind {m.group(2)}"] += 1
+    waits = sum(pairs.values()) or sum(1 for _, msg in d["logs"] if "files overlap with" in msg)
+    rep["overlap"] = {"concurrent_chunks_sharing_files": ov[:8], "turns_waited_on_overlap": waits, "top_waits": pairs.most_common(3)}
     if ov:
         flags.append(f"FLAG OVERLAP [{wl}] {len(ov)} concurrent chunk pair(s) held overlapping files (e.g. {ov[0]}) -> fix: disjoint-targets")
     if waits >= 10:
-        flags.append(f"FLAG OVERLAP [{wl}] {waits} planning ticks held ready work back on file overlap -> fix: disjoint-targets (choose targets that do not collide, or narrow the holder's scope)")
+        flags.append(f"FLAG OVERLAP [{wl}] {waits} planning ticks held ready work back on file overlap (most: {rep['overlap']['top_waits']}) -> fix: disjoint-targets (choose targets that do not collide, or narrow the holder's scope)")
     # --- base cache hit rate
     hits = miss = gates = 0
     moved = 0
@@ -362,7 +390,7 @@ def render(rep):
     c = rep["capacity"]
     L.append(f"-- capacity: avg {c['avg_used']} turns running vs {c['avg_allowed_by_memory']} allowed by memory over {c['minutes_sampled']} sampled min; {c['idle_while_work_waited']} idle min with work waiting; lanes {c['lanes']}; now {c['now']} --")
     o = rep["overlap"]
-    L.append(f"-- overlap: {len(o['concurrent_chunks_sharing_files'])} concurrent chunk pair(s) sharing files; {o['turns_waited_on_overlap']} ticks held on overlap --")
+    L.append(f"-- overlap: {len(o['concurrent_chunks_sharing_files'])} concurrent chunk pair(s) sharing files; {o['turns_waited_on_overlap']} ticks held on overlap {o.get('top_waits') or ''} --")
     b = rep["base_cache"]
     L.append(f"-- base cache: {b['gates']} gates, hit rate {b['hit_rate_pct']}% ({b['hit_files']} hit / {b['miss_files']} miss files), debt/main moved {b['debt_main_moves']}x --")
     L.append("-- tokens by role (fresh = input minus cached) --")

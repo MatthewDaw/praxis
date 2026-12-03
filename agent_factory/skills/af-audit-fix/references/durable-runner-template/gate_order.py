@@ -138,13 +138,16 @@ def status(tree=None, td=None):
 
 def main(argv):
     import argparse
+    argv = list(argv)
+    cmd = []
+    if "--" in argv:   # everything after the first `--` is the command to run (argparse's REMAINDER would swallow the options that follow the name)
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
     ap = argparse.ArgumentParser(prog="campaign.py gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for c in ("begin", "run"):
         p = sub.add_parser(c)
         p.add_argument("name"); p.add_argument("--tier", required=True); p.add_argument("--tree"); p.add_argument("--force")
-        if c == "run":
-            p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("end"); p.add_argument("name"); p.add_argument("--rc", type=int, required=True)
     p = sub.add_parser("skip"); p.add_argument("--tier", required=True); p.add_argument("--reason", required=True); p.add_argument("--tree")
     p = sub.add_parser("status"); p.add_argument("--tree")
@@ -152,7 +155,6 @@ def main(argv):
     if a.cmd == "begin":
         return begin(a.name, a.tier, a.tree, a.force)
     if a.cmd == "run":
-        cmd = a.command[1:] if a.command and a.command[0] == "--" else a.command
         if not cmd:
             print("gate run: no command after --", file=sys.stderr)
             return 2

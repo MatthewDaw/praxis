@@ -995,6 +995,9 @@ def sc_campaign_efficiency_gates_preflight_caps(e):
         check(go.begin("pw", "browser", root) == go.REFUSED and go.run("tsc", "typecheck", ["bash", "-c", "exit 0"], root) == 0
               and go.run("vt", "unit", ["bash", "-c", "exit 1"], root) == 1 and go.begin("dbt", "debt", root) == go.REFUSED, "helper: browser refused before the cheap gates, nothing after a failure")
         check(all("seconds" in r for r in go.rows(td)), "gate timings are recorded")
+        r = subprocess.run([sys.executable, str(e.bindir / "gate_order.py"), "run", "cli", "--tier", "typecheck", "--tree", str(root), "--", "bash", "-c", "exit 5"],
+                           env=dict(os.environ, DEBT_TURN_DIR=str(td)), capture_output=True, text=True)
+        check(r.returncode == 5 or "FAIL-FAST" in r.stderr, f"CLI: options after the name, command after --: {r.returncode} {r.stderr[-200:]}")
     finally:
         os.environ.pop("DEBT_TURN_DIR", None)
     # efficiency report: healthy window quiet, wasteful window flags with a fix category
@@ -1029,6 +1032,7 @@ def sc_campaign_efficiency_gates_preflight_caps(e):
         case({"a.ts": 'import { one } from "./b";\nexport { one };\nexport function two() { return 2; }\nconst side = Date.now();\nexport const x = side;\n', "b.ts": "export function one() { return 1; }\n"}, True)
         case({"a.ts": 'import { one } from "./b";\nexport { one };\nexport function two() { return 2; }\nconst side = Date.now();\nexport const x = side;\n', "b.ts": "export function one() { return 11; }\n"}, False)
         case({"a.ts": 'import { one } from "./b";\nexport function two() { return 2; }\nexport const x = 1;\n', "b.ts": "export function one() { return 1; }\nexport const side = Date.now();\n"}, False)
+        case({"a.ts": 'import { one } from "./b";\nexport function two() { return 2; }\nconst side = Date.now();\nexport const x = side;\n', "b.ts": "export function one() { return 1; }\n"}, False)   # `one` is no longer exported by a.ts
     else:
         print("  (sc_campaign_efficiency_gates_preflight_caps: move-only verifier skipped, set MOVE_ONLY_TS=<path to typescript> to run it)")
 
