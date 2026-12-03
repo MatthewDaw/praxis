@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Base-result cache for the debt campaign (row 137, 2026-12-03 speed-up; template: set DEBT_A / DEBT_CAMPAIGN_DIR / BASE_CACHE_FINGERPRINT_CMD). Imported by campaign.py (`campaign.py base-results`, `lane.sh base-results`).
+"""Base-result cache for the debt campaign (rows 137-139, 2026-12-03 speed-up; template: set DEBT_A / DEBT_CAMPAIGN_DIR / BASE_CACHE_FINGERPRINT_CMD, and for a project whose npm
+project is below the repo root BASE_CACHE_PROJECT_SUBDIR, plus BASE_CACHE_PW_DIR (default e2e/safety-net) and BASE_CACHE_RUN_ENV (default BASE_CACHE_RUN)). Imported by campaign.py (`campaign.py base-results`, `lane.sh base-results`).
 
 Every cleanup chunk and every area gate used to run the safety-net specs / unit tests on the UNCHANGED base, then on the candidate. The base
 does not change between gates, so its results are stored once per (debt/main sha, kind, spec file, spec content, fixture fingerprint) in
@@ -11,20 +12,26 @@ ones on the base (served on the turn's lane for Playwright), stores them, and wr
   options: --lookup-only (report hits/misses, run nothing)  --no-cache (run everything live; for gate_compare's one base rerun, never cached)
            --tree T (default: lane.sh base-tree SHA)  --item ID (for the log)
 
+Browser misses run in serial batches of 12 files after ONE lane preparation. Each completed batch is cached and checkpointed before
+the next starts; timeout/runner failure retains earlier files but marks the combined receipt incomplete. --no-cache stays one live run.
 Key parts: kind-specific FINGERPRINT (playwright: the lane fixture kit fingerprint + the base tree's e2e/safety-net support, config and
 baselines; vitest: the lockfile + vitest config) so a changed fixture kit or harness never reuses old results; the exact sha, so debt/main
 moving is an invalidation by construction (old sha directories are pruned after PRUNE_H hours). Hit/miss counts go to campaign.log and
 base-cache/stats.jsonl. OUT.meta.json records provenance ("cache", "mixed" or "live"); gate_compare.py refuses a cache-sourced
 --base-rerun, because a differing test's rerun must be live on both trees.
 Exit: 0 all results available (OUT written); 3 specs missing and no lane given/available (hits listed); 1 run failed (nothing cached from it)."""
-import argparse, hashlib, json, os, re, subprocess, sys, time
+import argparse, hashlib, json, os, re, shlex, signal, subprocess, sys, time, uuid
 from pathlib import Path
 
 A = Path(os.environ.get("DEBT_A") or os.environ.get("AUDIT_RUNNER_ROOT") or ".")        # the runner root
 C = Path(os.environ.get("DEBT_CAMPAIGN_DIR") or A / "debt-campaign")   # where lane.sh and gate_compare.py live
+PROJ = os.environ.get("BASE_CACHE_PROJECT_SUBDIR", "")   # npm project directory below the tree root ("" = the root itself)
+PW = os.environ.get("BASE_CACHE_PW_DIR", "e2e/safety-net")   # browser-suite directory inside the npm project
+RUN_ENV = os.environ.get("BASE_CACHE_RUN_ENV", "BASE_CACHE_RUN")   # env var the browser config reads to name its results directory
 CACHE = C / "base-cache"
 PRUNE_H = 12
 RUN_TIMEOUT_S = 2700
+PLAYWRIGHT_BATCH_FILES = 12  # bounded receipts; a later timeout must not erase earlier completed files
 
 
 def sha256(b):
@@ -58,22 +65,23 @@ def kit_fingerprint():
 
 
 def fingerprint(kind, tree, workspace=""):
-    mv = Path(tree) / "mvpvu"
+    mv = Path(tree) / PROJ
     if kind == "playwright":
-        return sha256("|".join([kit_fingerprint(), tree_hash(mv, ["e2e/safety-net/support", "e2e/safety-net/playwright.config.ts", "e2e/safety-net/baselines",
+        return sha256("|".join([kit_fingerprint(), tree_hash(mv, [PW + "/support", PW + "/playwright.config.ts", PW + "/baselines",
                                                                    "e2e/fixtures"])]))[:16]
     return sha256("|".join([file_hash(mv / "package-lock.json"), tree_hash(mv / workspace, ["vitest.config.ts", "vitest.config.js", "package.json"])]))[:16]
 
 
 def expand_specs(kind, tree, workspace, specs):
-    """Specs may be files or directories (relative to mvpvu/, or to mvpvu/<workspace> for vitest); returns sorted files relative to the same base."""
-    base = Path(tree) / "mvpvu" / (workspace if kind == "vitest" else "")
+    """Specs may be files or directories (relative to the npm project, or to <project>/<workspace> for vitest); returns sorted files relative to the same base."""
+    base = Path(tree) / PROJ / (workspace if kind == "vitest" else "")
     pat = re.compile(r"\.(spec|test|itest)\.[cm]?tsx?$")
     out = []
     for s in specs:
         p = base / s
         if p.is_dir():
-            out += [str(x.relative_to(base)) for x in sorted(p.rglob("*")) if x.is_file() and pat.search(x.name) and "node_modules" not in x.parts]
+            found = [str(x.relative_to(base)) for x in sorted(p.rglob("*")) if x.is_file() and pat.search(x.name) and "node_modules" not in x.parts]
+            out += found or [str(Path(s))]  # an empty selector is invalid, never an empty/full-suite success
         elif p.is_file():
             out.append(str(Path(s)))
         else:
@@ -91,13 +99,13 @@ def lookup(sha, kind, fp, workspace, spec, spec_sha):
         d = json.loads(p.read_text())
     except (OSError, ValueError):
         return None
-    return d if d.get("spec_sha") == spec_sha and d.get("fp") == fp and d.get("sha") == sha else None
+    return d if d.get("spec_sha") == spec_sha and d.get("fp") == fp and d.get("sha") == sha and d.get("results") else None
 
 
 def store(sha, kind, fp, workspace, spec, spec_sha, results):
     p = entry_path(sha, kind, fp, workspace, spec)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
+    tmp = p.with_name(p.name + "." + uuid.uuid4().hex + ".tmp")
     tmp.write_text(json.dumps({"sha": sha, "kind": kind, "fp": fp, "workspace": workspace, "spec": spec, "spec_sha": spec_sha, "ts": time.time(), "results": results}, indent=1))
     os.replace(tmp, p)
 
@@ -128,35 +136,67 @@ def group_by_file(results):
 
 
 # ---- the live runners (replaced by stubs in the tests) --------------------------------------------------------------------------
-def run_playwright(tree, specs, lane, log, item):
+def run_playwright(tree, specs, lane, log, item, prepare=True):
     """Serve `tree` on the lane (lane.sh up: production-build web mode, fresh fixtures preflight) and run exactly `specs`; returns {test id: status}."""
     import gate_compare
     env = dict(os.environ, DEBT_ITEM=item or os.environ.get("DEBT_ITEM", ""))
     if not env["DEBT_ITEM"]:
         env.pop("DEBT_ITEM")
-    r = subprocess.run(["bash", str(C / "lane.sh"), "up", str(lane), str(tree)], capture_output=True, text=True, timeout=1800, env=env)
-    if r.returncode != 0:
-        log(f"base-cache: lane {lane} up for the base failed: {(r.stderr or r.stdout)[-300:]}")
-        return None
+    if prepare:
+        r = subprocess.run(["bash", str(C / "lane.sh"), "up", str(lane), str(tree)], capture_output=True, text=True, timeout=1800, env=env)
+        if r.returncode != 0:
+            log(f"base-cache: lane {lane} up for the base failed: {(r.stderr or r.stdout)[-300:]}")
+            return None
     envtxt = subprocess.run(["bash", str(C / "lane.sh"), "env", str(lane)], capture_output=True, text=True, timeout=60, env=env).stdout
-    run_id = f"basecache-{int(time.time())}"
-    rep = Path(tree) / "mvpvu/e2e/safety-net/results" / run_id / "report.json"
-    cmd = f'{envtxt}\ncd {tree}/mvpvu && export MVPVU_SAFETY_RUN={run_id} && node_modules/.bin/playwright test --config e2e/safety-net/playwright.config.ts ' + " ".join(specs)
-    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=RUN_TIMEOUT_S)
-    log(f"base-cache: playwright base run rc={r.returncode} for {len(specs)} spec file(s)")
+    run_id = f"basecache-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+    rep = Path(tree) / PROJ / PW / "results" / run_id / "report.json"
+    cmd = f'{envtxt}\ncd {shlex.quote(str(Path(tree) / PROJ))} && export {RUN_ENV}={run_id} && exec node_modules/.bin/playwright test --config {PW}/playwright.config.ts ' + shlex.join(specs)
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    # Keep progress even if the parent gate is killed. A timeout terminates the
+    # whole browser process group before the lane can be reused by a continuation.
+    with (rep.parent / "runner.log").open("w") as output:
+        proc = subprocess.Popen(["bash", "-c", cmd], stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            rc = proc.wait(timeout=RUN_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            log(f"base-cache: browser batch timed out; earlier completed batches retained; log {rep.parent / 'runner.log'}")
+            return None
+    log(f"base-cache: playwright base run rc={rc} for {len(specs)} spec file(s); report {rep}")
     if not rep.exists():
         log("base-cache: no report.json from the base run; nothing cached")
         return None
     return gate_compare.load(str(rep))
 
 
+def write_receipt(out, merged, summary):
+    """Incomplete checkpoints are useful evidence, never a passing gate."""
+    if not out:
+        return
+    data = dict(merged)
+    if not summary.get("complete"):
+        data["(report errors)"] = "error"
+    for path, value in ((Path(out), data), (Path(str(out) + ".meta.json"), {**summary, "ts": time.time()})):
+        tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+        tmp.write_text(json.dumps(value, indent=1))
+        os.replace(tmp, path)
+
+
 def run_vitest(tree, workspace, specs, log):
     import gate_compare
-    out = Path(tree) / "mvpvu" / workspace / f".basecache-{int(time.time())}.json"
-    cmd = f"cd {tree}/mvpvu/{workspace} && node_modules/.bin/vitest run --reporter=json --outputFile={out} " + " ".join(specs)
-    if not (Path(tree) / "mvpvu" / workspace / "node_modules/.bin/vitest").exists():
+    out = Path(tree) / PROJ / workspace / f".basecache-{int(time.time())}.json"
+    cmd = f"cd {Path(tree) / PROJ / workspace} && node_modules/.bin/vitest run --reporter=json --outputFile={out} " + " ".join(specs)
+    if not (Path(tree) / PROJ / workspace / "node_modules/.bin/vitest").exists():
         cmd = cmd.replace("node_modules/.bin/vitest", "../../node_modules/.bin/vitest")
-    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=RUN_TIMEOUT_S)
+    # Campaign gates need every selected test even when the unchanged base is red.
+    # Explicit here as well as job.sh: direct callers must not inherit feedback bail.
+    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=RUN_TIMEOUT_S,
+                       env=dict(os.environ, TEST_FULL_CENSUS="1"))
     log(f"base-cache: vitest base run rc={r.returncode} for {len(specs)} file(s)")
     if not out.exists():
         return None
@@ -176,11 +216,31 @@ def resolve(a, log, runner=None):
         return 1, {}
     main_sha = subprocess.run(["git", "-C", str(A / "repo.git"), "rev-parse", "debt/main"], capture_output=True, text=True).stdout.strip()
     prune(main_sha, log)
-    tree = a.tree or subprocess.run(["bash", str(C / "lane.sh"), "base-tree", sha], capture_output=True, text=True, timeout=600).stdout.strip().splitlines()[-1]
+    tree = a.tree
+    if not tree:
+        r = subprocess.run(["bash", str(C / "lane.sh"), "base-tree", sha], capture_output=True, text=True, timeout=900)
+        if r.returncode != 0 or not r.stdout.strip():
+            log(f"base-cache: could not prepare the base tree for {sha[:12]}: {(r.stderr or r.stdout).strip()[-300:]}")
+            print(f"base tree unavailable (lane.sh base-tree failed): {(r.stderr or r.stdout).strip()[-300:]}", file=sys.stderr)
+            return 1, {}
+        tree = r.stdout.strip().splitlines()[-1]
     ws = a.workspace or ""
-    fp = fingerprint(a.kind, tree, ws)
     files = expand_specs(a.kind, tree, ws, a.specs)
-    base_dir = Path(tree) / "mvpvu" / (ws if a.kind == "vitest" else "")
+    base_dir = Path(tree) / PROJ / (ws if a.kind == "vitest" else "")
+    # Validate the entire selection BEFORE fingerprinting fixtures or running any tests.
+    # A misspelled file must not spend minutes running the valid part and report success.
+    invalid = [f for f in files if not (base_dir / f).is_file()]
+    if not files or invalid:
+        summary = {"sha": sha, "kind": a.kind, "specs": len(files), "complete": False,
+                   "invalid_files": invalid, "note": "select existing test files or nonempty directories; no tests run"}
+        log(f"base-cache: invalid selection: {invalid or 'no selected tests'}; no tests run")
+        if a.out and not a.lookup_only:
+            # Replace any stale receipt at the requested output with explicit invalid evidence.
+            Path(a.out).write_text(json.dumps({"(report errors)": "error"}))
+            Path(str(a.out) + ".meta.json").write_text(json.dumps({**summary, "source": "invalid", "ts": time.time()}, indent=1))
+        print(json.dumps(summary, indent=1))
+        return 1, summary
+    fp = fingerprint(a.kind, tree, ws)
     hits, misses, merged = [], [], {}
     spec_sha = {f: file_hash(base_dir / f) for f in files}
     for f in files:
@@ -192,43 +252,65 @@ def resolve(a, log, runner=None):
     summary = {"sha": sha, "kind": a.kind, "fingerprint": fp, "specs": len(files), "hits": len(hits), "misses": len(misses), "missing_files": misses,
                "source": "live" if a.no_cache else ("cache" if not misses else ("mixed" if hits else "live"))}
     ran = None
+    runner_failed = False
     if misses and not a.lookup_only:
         present = [f for f in misses if spec_sha[f] != "absent"]
         if a.kind == "playwright" and not a.lane:
             log(f"base-cache: {a.item or '-'} sha={sha[:12]} {a.kind}: hit {len(hits)} miss {len(misses)}; no --lane given, missing specs not run")
             summary["note"] = "missing specs need --lane N"
+            summary["complete"] = False
+            write_receipt(a.out, merged, summary)
             print(json.dumps(summary, indent=1))
             return 3, summary
         if present:
-            ran = runner(a.kind, tree, ws, present, a.lane) if runner else (
-                run_playwright(tree, present, a.lane, log, a.item) if a.kind == "playwright" else run_vitest(tree, ws, present, log))
-            if ran is None:
-                print(json.dumps(summary, indent=1))
-                return 1, summary
+            # One lane preparation, multiple independently complete reports. File
+            # order is preserved and flow specs remain serial on the same lane.
+            size = PLAYWRIGHT_BATCH_FILES if a.kind == "playwright" and not a.no_cache else len(present)
+            batches = [present[i:i + size] for i in range(0, len(present), size)]
+            summary.update(complete=False, batches=len(batches), completed_batches=0, ran_missing=0)
+            write_receipt(a.out, merged, summary)  # replace stale success BEFORE expensive work
+        for batch_index, batch in enumerate(batches if present else []):
+            try:
+                ran = runner(a.kind, tree, ws, batch, a.lane) if runner else (
+                    run_playwright(tree, batch, a.lane, log, a.item, prepare=batch_index == 0) if a.kind == "playwright" else run_vitest(tree, ws, batch, log))
+            except (subprocess.SubprocessError, OSError) as exc:
+                log(f"base-cache: batch {batch_index + 1} failed: {type(exc).__name__}; retaining completed batches")
+                ran = None
+            if ran is None or "(report errors)" in ran:
+                runner_failed = True
+                summary["runner_error"] = f"batch {batch_index + 1} failed or contains runner errors"
+                break
             by = group_by_file(ran)
-            for f in present:
+            for f in batch:
                 got = by.get(f)
                 if got is None:
                     got = {}
-                    for k, v in by.items():       # reporters spell the file relative to mvpvu/ or the workspace: match by suffix
+                    for k, v in by.items():       # reporters spell the file relative to the npm project or the workspace: match by suffix
                         if k.endswith(f) or f.endswith(k):
                             got.update(v)
+                if not got or any(status.lower() == "interrupted" for status in got.values()):
+                    continue  # an excluded or unreported spec must never become an empty cache hit
                 if not a.no_cache:
                     store(sha, a.kind, fp, ws, f, spec_sha[f], got)
                 merged.update(got)
-            summary["ran_missing"] = len(present)
-    summary["complete"] = not ([f for f in misses if spec_sha[f] == "absent"]) and (ran is not None or not misses)
+            summary["ran_missing"] += len(batch)
+            summary["completed_batches"] += 1
+            write_receipt(a.out, merged, summary)
+            log(f"base-cache: checkpoint batch {batch_index + 1}/{len(batches)} ({len(merged)} test results); remaining files are not gated")
+    by_merged = group_by_file(merged)
+    unreported = [f for f in files if not any(k == f or k.endswith("/" + f) or f.endswith("/" + k) for k in by_merged)]
+    summary["unreported_files"] = unreported
+    summary["complete"] = not runner_failed and not unreported and (ran is not None or not misses)
     log(f"base-cache: {a.item or '-'} sha={sha[:12]} {a.kind} fp={fp[:8]}: hit {len(hits)} miss {len(misses)} of {len(files)} spec file(s)"
-        + (f"; ran the {len(misses)} missing on the base" if ran is not None else "") + (" (live, cache bypassed)" if a.no_cache else ""))
+        + (f"; reported {summary.get('ran_missing', 0)} missing files on the base" if misses and not a.lookup_only else "") + (" (live, cache bypassed)" if a.no_cache else ""))
     CACHE.mkdir(parents=True, exist_ok=True)
     with open(CACHE / "stats.jsonl", "a") as fh:
         fh.write(json.dumps({"ts": time.time(), "item": a.item, "sha": sha[:12], "kind": a.kind, "hits": len(hits), "misses": len(misses), "specs": len(files),
                              "live": bool(a.no_cache)}) + "\n")
     if a.out and not a.lookup_only:
-        Path(a.out).write_text(json.dumps(merged, indent=1))
-        Path(str(a.out) + ".meta.json").write_text(json.dumps({**summary, "source": summary["source"], "ts": time.time()}, indent=1))
+        write_receipt(a.out, merged, summary)
     print(json.dumps({k: v for k, v in summary.items() if k != "missing_files"} | {"missing_files": misses[:30]}, indent=1))
-    return 0, summary
+    return (0 if summary["complete"] else 1), summary
 
 
 def build_parser(ap):

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Driver command `efficiency` (row 138): where did a campaign's wall-clock go, and which of it was waste. Template copy of the MVPVU debt campaign's
-debt-campaign/efficiency.py; the driver wires it as `python3 campaign.py efficiency [--window 6h --window 24h] [--json|--flags-only]` by calling
+"""Driver command `efficiency` (row 138): where did a campaign's wall-clock go, and which of it was waste. Template copy of a debt campaign's
+debt-campaign/efficiency.py (ported back by the doctor, rows 138-139); the driver wires it as `python3 campaign.py efficiency [--window 6h --window 24h] [--json|--flags-only]` by calling
 `efficiency.run(<driver module>, windows, as_json, flags_only)`. The driver module must expose: load_state(), C (campaign dir), LOG (campaign log path),
-SH (shared dir), CONCURRENCY, RESERVED_LANES, lane_holders(st). State layout it reads: state["items"][id] with kind, turns[] (n, started, ended, outcome,
+SH (shared dir), CONCURRENCY, RESERVED_LANES, lane_holders(st). Optional, for QUEUED_SCOPE and ORPHAN_GATE (skipped when absent): overlaps(a, b),
+overlap_scope(it, other=None), scope_of(it, other=None), changed_files(branch, other=None), is_ratchet_file(path), capped_gate_jobs(it, turn); the planning-tick log
+line QUEUED_SCOPE reads is `plan: <item> waits: files overlap with <holder>` (override with K.PLAN_WAIT_RE). State layout it reads: state["items"][id] with kind, turns[] (n, started, ended, outcome,
 result_status, summary, gates, fu_chunk, chunk, dir), chunks[] / fu_chunks[] / open_chunk, plus cleanup-ledger.jsonl, capacity.jsonl (one row per
 driver tick: ts, mem, running, ready, waiting), engine/events.jsonl and each turn dir's gate-timings.jsonl (gate_order.py). A turn whose result_status contains
 "waiting" (model released while supervised gates run) is a continuation, not a non-landing turn.
@@ -24,6 +26,11 @@ FLAG rules (add a rule here whenever the owner or coordinator finds an obvious s
   BASE_CACHE        base-cache hit rate < 30% with >= 5 gates                                -> cache
   OVERLAP           concurrent chunks held overlapping files / turns waited on overlap       -> disjoint-targets
   NO_LANDING        work ran for >= 90 min in the window and nothing landed                  -> any (find the cause)
+  GATE_SETUP        a gate wrapper failed before any compiler or test ran                    -> infrastructure | command-validation
+  GATE_CWD          npm gate ran above its package.json, before execution                  -> command-cwd
+  REPLAY_SELECTION  a paired replay omitted required differing test identities               -> selection-preflight
+  QUEUED_SCOPE      an overlap wait comes only from future follow-up anchors                 -> active-scope
+  ORPHAN_GATE       a capped model released an item while its host gates still run            -> retain-job-ownership
 Each FLAG line: `FLAG <RULE> [<window>] <subject>: <numbers> -> fix: <category>`."""
 import collections, json, os, re, statistics, sys, time
 from pathlib import Path
@@ -134,6 +141,112 @@ def read_jsonl(path):
     return rows
 
 
+SETUP_ERROR = re.compile(r"^campaign\.py gate(?: (?:run|begin|end|skip|status))?: error: .+$|^gate: DEBT_TURN_DIR is not set[^\n]*$", re.M)
+
+
+def setup_errors(tdir, since):
+    """Bounded reads of gate diagnostics; never expose raw commands or env dumps.
+
+    One matching log is one failed invocation, even with repeated diagnostics.
+    The mtime excludes old failures inside turns continuing into a new window.
+    """
+    found = []
+    for p in sorted(Path(tdir).glob('*.log')):
+        try:
+            stamp = p.stat().st_mtime
+            if stamp < since:
+                continue
+            with p.open(errors='replace') as f:
+                head = f.read(16384)
+            if SETUP_ERROR.search(head):
+                found.append({'log': str(p), 'ts': stamp})
+        except OSError:
+            continue
+    return found
+
+
+def cwd_errors(tdir, since):
+    """An npm missing-manifest failure is setup waste, not a compiler failure."""
+    found = []
+    for p in sorted(Path(tdir).glob('*.log')):
+        try:
+            stamp = p.stat().st_mtime
+            if stamp < since:
+                continue
+            with p.open(errors='replace') as f:
+                head = f.read(16384)
+            if re.search(r"^npm (?:error|ERR!) .*Could not read package\.json:.*ENOENT", head, re.M) or re.search(r"^gate: npm project cwd has no package\.json:", head, re.M):
+                found.append({'log': str(p), 'ts': stamp})
+        except OSError:
+            continue
+    return found
+
+
+def replay_errors(tdir, since):
+    """Comparison receipts are small; raw Playwright reports are never scanned.
+
+    Older receipts lack rerun_coverage_errors: resolved replay cases together
+    with pending cases prove the supplied paired run was incomplete.
+    """
+    found = []
+    paths = set(Path(tdir).glob('*.json'))
+    for p in sorted(paths):
+        try:
+            stat = p.stat()
+            if stat.st_mtime < since or stat.st_size > 262144:
+                continue
+            d = json.loads(p.read_text())
+            if not isinstance(d, dict):
+                continue
+            missing = d.get('rerun_coverage_errors')
+            if missing is None and any(d.get(k) for k in ('flaky_cleared', 'base_red', 'real_regressions')):
+                missing = d.get('needs_rerun')
+            if isinstance(missing, list) and missing:
+                found.append({'report': str(p), 'ts': stat.st_mtime, 'ids': missing})
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+PLAN_WAIT_RE = re.compile(r"plan: (\S+) waits: files overlap with (?:running |holding |Mac-held )?(\S+)")
+
+
+def queued_scope_waits(K, st, logs):
+    """Waits at the latest planning tick that exist only because of FUTURE follow-up anchors (current ownership, not historical queue shapes)."""
+    need = ("overlaps", "overlap_scope", "is_ratchet_file")
+    if not all(hasattr(K, n) for n in need):
+        return []
+    rx = getattr(K, "PLAN_WAIT_RE", PLAN_WAIT_RE)
+    out = []
+    recent = max((t for t, msg in logs if msg.startswith("plan:")), default=0)
+    for stamp, msg in logs:
+        m = rx.search(msg)
+        if not m or stamp < recent - 900:
+            continue
+        a, b = (st["items"].get(i) for i in m.groups())
+        if not a or not b or b.get("mac_held") or not K.overlaps(a, b):
+            continue
+        fa, fb = K.overlap_scope(a, other=b.get("branch")), K.overlap_scope(b, other=a.get("branch"))
+        if not any((p.startswith(q) or q.startswith(p)) for p in fa for q in fb if not K.is_ratchet_file(p) and not K.is_ratchet_file(q)):
+            out.append({"item": a["id"], "holder": b["id"], "ts": stamp})
+    return out
+
+
+def orphan_gates(K, st):
+    """Items requeued after a capped model turn while that turn's supervised host jobs still run (nothing owns them)."""
+    if not hasattr(K, "capped_gate_jobs"):
+        return []
+    out = []
+    for it in st["items"].values():
+        if it.get("status") in ("pending", "ready") and not it.get("gate_wait") and it.get("turns"):
+            last = it["turns"][-1]
+            if last.get("capped") and not any(t.get("outcome") == "running" for t in it["turns"]):
+                units = K.capped_gate_jobs(it, last)
+                if units:
+                    out.append({"item": it["id"], "turn": last["n"], "units": units})
+    return out
+
+
 def gather(K, since):
     st = K.load_state()
     turns, chunks = [], []
@@ -144,6 +257,9 @@ def gather(K, since):
                 tt.update(item=it["id"], item_kind=it["kind"])
                 tdir = Path(t.get("dir") or "")
                 tt["timings"] = read_jsonl(tdir / "gate-timings.jsonl") if t.get("dir") else []
+                tt["setup_errors"] = setup_errors(tdir, since) if t.get("dir") else []
+                tt["cwd_errors"] = cwd_errors(tdir, since) if t.get("dir") else []
+                tt["replay_errors"] = replay_errors(tdir, since) if t.get("dir") else []
                 turns.append(tt)
         for c in (it.get("chunks") or []):
             chunks.append({**{k: c.get(k) for k in ("n", "opened", "closed", "outcome", "targets", "tier", "reason", "kind")}, "item": it["id"], "ckind": it["id"].replace("cleanup-", "")})
@@ -156,7 +272,8 @@ def gather(K, since):
     logs = log_lines(K.LOG, since - 600)
     capacity = [r for r in read_jsonl(K.C / "capacity.jsonl") if float(r.get("ts") or 0) >= since]
     engine = [r for r in read_jsonl(K.SH / "engine/events.jsonl") if float(r.get("ts") or 0) >= since]
-    return {"turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
+    queued_scope, orphan = queued_scope_waits(K, st, logs), orphan_gates(K, st)
+    return {"orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
             "conc": list(K.CONCURRENCY), "state_conc": st.get("concurrency"), "lanes": {"reserved": list(K.RESERVED_LANES), "held": sorted(K.lane_holders(st))}}
 
 
@@ -171,6 +288,18 @@ def analyze(d, window_s, now):
     rep = {"window_h": window_s / 3600.0, "by_item": {}, "by_kind": {}, "flags": [], "notes": []}
     wl = f"{window_s / 3600:g}h"
     flags = rep["flags"]
+    setup = {(t['item'], t['n'], e['log']) for t in turns for e in t.get('setup_errors', []) if float(e.get('ts') or 0) >= since}
+    rep['gate_setup'] = {'failed_invocations': len(setup), 'turns': sorted({f'{item}#{n}' for item, n, _ in setup})}
+    if setup:
+        flags.append(f"FLAG GATE_SETUP [{wl}] campaign: {len(setup)} gate wrapper invocation(s) failed before execution in {', '.join(rep['gate_setup']['turns'])} -> fix: infrastructure|command-validation")
+    cwd = {(t['item'], t['n'], e['log']) for t in turns for e in t.get('cwd_errors', []) if float(e.get('ts') or 0) >= since}
+    rep['gate_cwd'] = {'failed_invocations': len(cwd), 'turns': sorted({f'{item}#{n}' for item, n, _ in cwd})}
+    if cwd:
+        flags.append(f"FLAG GATE_CWD [{wl}] campaign: {len(cwd)} npm gate invocation(s) ran without package.json in {', '.join(rep['gate_cwd']['turns'])} -> fix: command-cwd (resolve project directory before gate execution)")
+    replay = {(t['item'], t['n'], tid) for t in turns for r in t.get('replay_errors', []) if float(r.get('ts') or 0) >= since for tid in r['ids']}
+    rep['replay_selection'] = {'missing_identities': len(replay), 'turns': sorted({f'{item}#{n}' for item, n, _ in replay})}
+    if replay:
+        flags.append(f"FLAG REPLAY_SELECTION [{wl}] campaign: paired reruns omitted {len(replay)} required identities in {', '.join(rep['replay_selection']['turns'])} -> fix: selection-preflight (generated identity selectors and validate --list before browser execution)")
 
     def bucket():
         return {"turns": 0, "minutes": 0.0, "mix": collections.Counter(), "landed": 0, "reasons": []}
@@ -341,6 +470,16 @@ def analyze(d, window_s, now):
         flags.append(f"FLAG OVERLAP [{wl}] {len(ov)} concurrent chunk pair(s) held overlapping files (e.g. {ov[0]}) -> fix: disjoint-targets")
     if waits >= 10:
         flags.append(f"FLAG OVERLAP [{wl}] {waits} planning ticks held ready work back on file overlap (most: {rep['overlap']['top_waits']}) -> fix: disjoint-targets (choose targets that do not collide, or narrow the holder's scope)")
+    queued = d.get("queued_scope_waits") or []
+    rep["overlap"]["queued_scope_waits"] = queued
+    if queued:
+        names = sorted({r["item"] + " behind " + r["holder"] for r in queued})
+        flags.append(f"FLAG QUEUED_SCOPE [{wl}] campaign: disjoint active chunks blocked by queued follow-up anchors ({', '.join(names)}) -> fix: active-scope (protect active anchors and actual edits; retain queued families)")
+    orphan = d.get("orphan_gates") or []
+    rep["orphan_gates"] = orphan
+    if orphan:
+        names = sorted({r["item"] + "#" + str(r["turn"]) for r in orphan})
+        flags.append(f"FLAG ORPHAN_GATE [{wl}] campaign: capped model released ownership with live supervised gates ({', '.join(names)}) -> fix: retain-job-ownership (wait for original jobs; validate receipts before continuation)")
     # --- base cache hit rate
     hits = miss = gates = 0
     moved = 0

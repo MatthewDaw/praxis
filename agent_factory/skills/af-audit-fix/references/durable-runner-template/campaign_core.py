@@ -473,12 +473,26 @@ def rerun_verdict(cand_rerun_status, base_rerun_status):
 
 
 SYSTEMIC_REVERT = re.compile(
-    r"(pinned|unchanged|executed|identical on|reproduce[sd]? on|persist\w* on|fails? (identically )?on)[^.;]{0,40}\bbase\b|base-proven|base[- ]red"
-    r"|already fails[^.;]{0,40}base|systemd|user scope bus|did not become healthy|dead-code (gate|guard)|jscpd|ENOENT|fixture preflight|lane \d+ readiness", re.I)
+    r"(?:unchanged[- ]base|pinned[- ]base|base)[^.;]{0,80}\b(?:fail(?:ed|s|ure)?|broken|unhealthy)\b"
+    r"|(?:fail(?:ed|s)? (?:identically )?on|identical on|reproduce[sd]? on|persist\w* on)[^.;]{0,40}\bbase\b"
+    r"|base[- ](?:proven|red)|already fails[^.;]{0,40}base|systemd|user scope bus|did not become healthy|dead-code (gate|guard)|jscpd|ENOENT|fixture preflight|lane \d+ readiness", re.I)
+CANDIDATE_REGRESSION = re.compile(
+    r"\b(?:[1-9]\d*|one|real|new|candidate[- ]only) (?:real )?regressions?\b"
+    r"|\b(?:still differs|rerun still differ(?:s|ed)?|candidate[- ]only failure)\b"
+    r"|\bbase(?: rerun)? (?:passed|passes|pass)[^.\n]{0,100}\bcandidate (?:failed|fails)\b"
+    r"|\bcandidate (?:failed|fails)[^.\n]{0,100}\bbase(?: rerun)? (?:passed|passes|pass)\b", re.I)
+NO_REGRESSIONS = re.compile(r"\b(?:no|zero|0) (?:new |real )?regressions?\b", re.I)
 
 
-def revert_outcome(text: str, requeues: int = 0, max_requeues: int = 2) -> str:
-    return "requeued" if SYSTEMIC_REVERT.search(text or "") and requeues < max_requeues else "reverted"
+def revert_outcome(text: str, requeues: int = 0, max_requeues: int = 2, cause: str = None) -> str:
+    """Retry ('requeued') only an infrastructure or base failure; a candidate regression is never retried (row 139). `text` is the FAILURE evidence only (summary, failures,
+    FAILED gates): a passing gate's detail such as 'executed base' once re-armed an unrelated, proven regression. A 'no new regressions' receipt is not a finding.
+    `cause` is the turn's own revert_cause when it states one."""
+    text = NO_REGRESSIONS.sub("", text or "")
+    if cause in ("candidate-regression", "no-safe-change") or CANDIDATE_REGRESSION.search(text):
+        return "reverted"
+    systemic = cause in ("infrastructure", "base-failure") or SYSTEMIC_REVERT.search(text)
+    return "requeued" if systemic and requeues < max_requeues else "reverted"
 
 
 def progress_fingerprint(landed_shas, metrics, states) -> str:
@@ -544,7 +558,8 @@ def chunk_after_turn(work_turns: int, landed: bool, budget: int = FU_CHUNK_WORK_
 AREA_SOFT_CAP_S, AREA_HARD_CAP_S = 2700, 4200   # area / follow-up turns: land what passes by 45 min; the driver stops the unit at 70, refunds the attempt and splits
 GATE_TIER_RANK = {"typecheck": 1, "unit": 2, "debt": 3, "lint": 3, "browser": 4}   # cheapest first (gate_order.py enforces it per tree content)
 TIERS = ("static-only", "move-only", "browser")   # risk tiers a chunk can be landed under; only 'browser' runs the browser comparison
-EFFICIENCY_FLAG_RULES = ("NONLANDING", "SLOW_LANDING", "LONG_TURN", "UNUSED_CAPACITY", "GATE_ORDER", "REPEATED_REVERT", "BASE_CACHE", "OVERLAP", "NO_LANDING")
+EFFICIENCY_FLAG_RULES = ("NONLANDING", "SLOW_LANDING", "LONG_TURN", "UNUSED_CAPACITY", "GATE_ORDER", "REPEATED_REVERT", "BASE_CACHE", "OVERLAP", "NO_LANDING",
+                         "GATE_SETUP", "GATE_CWD", "REPLAY_SELECTION", "QUEUED_SCOPE", "ORPHAN_GATE")   # the last five are row 139
 
 
 def turn_cap_action(age_s: float, soft: int = AREA_SOFT_CAP_S, hard: int = AREA_HARD_CAP_S, grace: int = 120) -> str:
@@ -607,3 +622,50 @@ def gate_allowed(tier: str, rows: list) -> tuple:
         if not any(GATE_TIER_RANK.get(r["tier"]) == g and (r.get("rc") == 0 or r.get("skipped")) for r in rows):
             return False, f"a cheaper gate (rank {g}) has not passed yet"
     return True, ""
+
+
+# ---- row 139 (2026-12-03): parallel-run lessons the doctor found, ported back ----------------------------------------------------------------
+def overlap_scope(item: dict, branch_changed=(), declared_only: bool = False) -> list:
+    """The files an item OWNS for overlap decisions. A split area owns only its ACTIVE follow-up chunk (plus the files its branch really edits); queued families are future
+    work and must not make a disjoint active chunk wait (QUEUED_SCOPE). `item`: {kind, scope, fu_chunks (None = not split), fu_active: {files}}. A whole area owns its
+    declared scope plus its branch's real edits."""
+    if item.get("kind") == "area" and item.get("fu_chunks") is not None and not declared_only:
+        active = [f for c in item["fu_chunks"] if c.get("state") == "active" for f in c.get("files", [])]
+        active += (item.get("fu_active") or {}).get("files", [])
+        return sorted(set(active + list(branch_changed)))
+    scope = list(item.get("scope") or [])
+    return scope if declared_only else scope + list(branch_changed)
+
+
+def areas_overlap(a: dict, b: dict, changed_a=(), changed_b=(), is_ratchet=lambda p: False, b_declared_only: bool = False) -> bool:
+    """Do two items touch the same paths? Two whole areas that both already have commits collide only on files they REALLY both changed (a broad declared prefix once held
+    one back for hours behind an area editing a sibling directory); otherwise compare overlap scopes by path prefix. `changed_*`: each branch's own commits relative to the other."""
+    if a.get("kind") == "area" and b.get("kind") == "area" and a.get("fu_chunks") is None and b.get("fu_chunks") is None and not b.get("mac_held") and not b_declared_only:
+        ca = [p for p in changed_a if not is_ratchet(p)]
+        cb = [p for p in changed_b if not is_ratchet(p)]
+        if ca and cb:
+            return bool(set(ca) & set(cb))
+    sa = [p for p in overlap_scope(a, changed_a) if not is_ratchet(p)]
+    sb = [p for p in overlap_scope(b, changed_b, b_declared_only) if not is_ratchet(p)]
+    return any(p.startswith(q) or q.startswith(p) for p in sa for q in sb)
+
+
+def capped_gate_recovery(item: dict, last_turn: dict, live_units: list, branch_tip) -> bool:
+    """ORPHAN_GATE policy: a model turn that hit its cap while supervised host gates still run must NOT release the item's lane and files. True = convert the requeue into a
+    gate wait that retains the original job receipts (an UNKNOWN verdict checkpoint: no gate is inferred passed, failure history is kept, the continuation verifies each receipt's
+    source against the current candidate and latest main). Needs: item pending/ready, no gate wait yet, the last turn capped, no running turn, live registered jobs, a branch tip."""
+    if item.get("status") not in ("pending", "ready") or item.get("gate_wait") or not item.get("turns"):
+        return False
+    if any(t.get("outcome") == "running" for t in item["turns"]):
+        return False
+    return bool(last_turn.get("capped") and live_units and branch_tip)
+
+
+def gate_wait_state(wait: dict, live_units: list, now: float) -> str:
+    """'keep' while the registered jobs still run inside the wait's deadline (ownership retained, model not polling), else 'ready' (the jobs exited), or 'timeout' (the deadline
+    passed with jobs live: a model may diagnose a lost receipt, still never marks a gate passed)."""
+    if wait.get("ready"):
+        return "ready"
+    if live_units and now < wait["deadline"]:
+        return "keep"
+    return "timeout" if live_units else "ready"

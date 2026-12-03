@@ -932,8 +932,8 @@ def sc_campaign_hard_limit_tiers_and_cache(e):
     check(k.chunk_after_turn(1, True) == "landed" and k.chunk_after_turn(1, False) == "continue" and k.chunk_after_turn(2, False) == "abandoned", "chunk lifecycle")
     bc = e.mod("base_cache")
     root = e.tmp / "bc"
-    (root / "tree/mvpvu/e2e/safety-net/specs/a").mkdir(parents=True)
-    (root / "tree/mvpvu/e2e/safety-net/specs/a/x.spec.ts").write_text("1")
+    (root / "tree/app/e2e/safety-net/specs/a").mkdir(parents=True)
+    (root / "tree/app/e2e/safety-net/specs/a/x.spec.ts").write_text("1")
     subprocess.check_call(["git", "init", "-q", str(root / "w")])
     for kv in (("user.email", "t@example.invalid"), ("user.name", "t")):
         subprocess.check_call(["git", "-C", str(root / "w"), "config", *kv])
@@ -944,6 +944,7 @@ def sc_campaign_hard_limit_tiers_and_cache(e):
     subprocess.check_call(["git", "-C", str(root / "w"), "push", "-q", str(root / "repo.git"), "HEAD:refs/heads/debt/main"], stderr=subprocess.DEVNULL)
     bc.A, bc.C = root, root / "debt-campaign"; bc.CACHE = bc.C / "base-cache"
     os.environ["BASE_CACHE_FINGERPRINT_CMD"] = "echo fp1"
+    bc.PROJ = "app"
     calls = []
     def runner(kind, tree, ws, files, lane):
         calls.append(list(files)); return {f"{files[0]}::t::p": "passed"}
@@ -1037,6 +1038,125 @@ def sc_campaign_efficiency_gates_preflight_caps(e):
         print("  (sc_campaign_efficiency_gates_preflight_caps: move-only verifier skipped, set MOVE_ONLY_TS=<path to typescript> to run it)")
 
 
+def sc_campaign_parallel_run_lessons(e):
+    """Row 139: what a doctor learned running jobs in parallel, ported back. Every assertion below fails on the row-138 template (the helpers, flags and
+    rules did not exist or behaved otherwise): candidate regressions are never retried, a split area owns only its ACTIVE chunk, a capped model turn cannot
+    orphan live host gates, npm gates resolve their project directory first, a partial paired replay is rejected before any browser starts, a gate that
+    ignores the known-red ledger or unexecuted coverage cannot pass, an empty selection is invalid, and every one of these has an efficiency FLAG."""
+    import argparse, json, os, subprocess, sys, tempfile, types
+    k = e.mod("campaign_core")
+    # retry classification: base/infrastructure failures retry, a candidate regression never does, passing-gate detail and 'no regressions' are not evidence
+    check(k.revert_outcome("candidate-only failure; base rerun passed, candidate failed") == "reverted", "candidate regression retried")
+    check(k.revert_outcome("2 regressions; the unchanged base also failed other files") == "reverted", "a real regression must win over base noise")
+    check(k.revert_outcome("no new regressions; browser lane 3 readiness failed") == "requeued", "'no new regressions' read as a finding")
+    check(k.revert_outcome("anything", cause="infrastructure") == "requeued" and k.revert_outcome("anything", cause="candidate-regression") == "reverted"
+          and k.revert_outcome("base failed", cause="infrastructure", requeues=2) == "reverted", "explicit cause / retry cap")
+    # follow-up ownership: a split area owns its ACTIVE chunk + real edits, never its queued families
+    split = {"kind": "area", "scope": ["apps/web/"], "fu_chunks": [{"state": "active", "files": ["apps/web/a/"]}, {"state": "pending", "files": ["apps/web/z/"]}], "fu_active": {"files": ["apps/web/a/"]}}
+    other = {"kind": "cleanup", "scope": ["apps/web/z/x.ts"], "fu_chunks": None}
+    check(k.overlap_scope(split, ["apps/web/support.ts"]) == ["apps/web/a/", "apps/web/support.ts"], "queued family leaked into the active scope")
+    check(not k.areas_overlap(split, other) and k.areas_overlap(split, {"kind": "cleanup", "scope": ["apps/web/a/y.ts"]}), "false future-family overlap / real overlap lost")
+    wa, wb = {"kind": "area", "scope": ["apps/api/routes/"], "fu_chunks": None}, {"kind": "area", "scope": ["apps/api/routes/schedule/"], "fu_chunks": None}
+    check(not k.areas_overlap(wa, wb, ["apps/api/routes/teams.ts"], ["apps/api/routes/schedule/x.ts"]) and k.areas_overlap(wa, wb, ["a.ts"], ["a.ts"])
+          and not k.areas_overlap(wa, wb, ["package-lock.json", "a/x.ts"], ["package-lock.json", "b/y.ts"], is_ratchet=lambda f: f.endswith("lock.json")), "two committed areas collide only on files both really changed")
+    # capped model + live host gates: retain ownership, never infer a verdict
+    it = {"status": "pending", "turns": [{"n": 3, "capped": True, "outcome": "ok"}]}
+    check(k.capped_gate_recovery(it, it["turns"][-1], ["job-1.service"], "abc") and not k.capped_gate_recovery(it, it["turns"][-1], [], "abc")
+          and not k.capped_gate_recovery({**it, "gate_wait": {"units": ["j"]}}, it["turns"][-1], ["j"], "abc") and not k.capped_gate_recovery({**it, "status": "running"}, it["turns"][-1], ["j"], "abc")
+          and not k.capped_gate_recovery({**it, "turns": [{"capped": True, "outcome": "running"}]}, {"capped": True}, ["j"], "abc") and not k.capped_gate_recovery(it, {"capped": False}, ["j"], "abc"),
+          "capped_gate_recovery policy")
+    w = {"deadline": 100}
+    check([k.gate_wait_state(w, ["j"], 50), k.gate_wait_state(w, ["j"], 150), k.gate_wait_state(w, [], 50), k.gate_wait_state({"ready": True, "deadline": 1}, ["j"], 0)]
+          == ["keep", "timeout", "ready", "ready"], "gate wait states")
+    # npm project cwd: resolved before execution; none or several is a setup error before a compiler starts
+    go = e.mod("gate_order")
+    root = Path(tempfile.mkdtemp(prefix="cwd-", dir=e.tmp))
+    check(go.command_cwd(["bash", "-c", "true"], root) == str(root.resolve()), "non-npm commands keep their cwd")
+    try:
+        go.command_cwd(["npm", "run", "x"], root); check(False, "npm with no manifest below the tree must be refused")
+    except ValueError:
+        pass
+    (root / "web").mkdir(); (root / "web/package.json").write_text("{}")
+    check(go.command_cwd(["npm", "run", "x"], root) == str((root / "web").resolve()), "nested npm project not resolved")
+    (root / "api").mkdir(); (root / "api/package.json").write_text("{}")
+    try:
+        go.command_cwd(["npm", "test"], root); check(False, "two manifests are ambiguous")
+    except ValueError:
+        pass
+    os.environ["GATE_NPM_SUBDIRS"] = "api"
+    try:
+        check(go.command_cwd(["npm", "test"], root) == str((root / "api").resolve()), "GATE_NPM_SUBDIRS pin")
+    finally:
+        os.environ.pop("GATE_NPM_SUBDIRS", None)
+    (root / "package.json").write_text("{}")
+    check(go.command_cwd(["npm", "test"], root) == str(root.resolve()), "a root manifest wins")
+    # gate_compare: coverage and the known-red ledger
+    gc = e.mod("gate_compare")
+    check(gc.coverage_errors({"a": "passed"}, {}) and gc.coverage_errors({"a": "passed"}, {"a": "skipped"}) and not gc.coverage_errors({"a": "passed"}, {"a": "passed", "b": "failed"})
+          and gc.coverage_errors({"a": "passed"}, {"a": "weird"}), "coverage errors")
+    # replay selection: tags and trailing spaces survive, an empty or partial listing is rejected before any browser starts
+    rs = e.mod("replay_selection")
+    d = Path(tempfile.mkdtemp(prefix="rs-", dir=e.tmp))
+    def report(titles):
+        return {"suites": [{"title": "f.spec.ts", "file": "f.spec.ts", "specs": [{"title": t, "file": "f.spec.ts", "line": 10 + i, "tests": [{"projectName": "chromium", "results": [{"status": st}]}]}
+                                                                              for i, (t, st) in enumerate(titles)]}]}
+    titles = [("flow a @smoke", "passed"), ("flow b ", "passed"), ("flow c @slow", "passed"), ("flow d", "passed")]
+    (d / "b.json").write_text(json.dumps(report(titles)))
+    (d / "c.json").write_text(json.dumps(report([(t, "failed") for t, _ in titles[:3]] + titles[3:])))
+    plan = rs.plan(str(d / "b.json"), str(d / "c.json"), side="candidate")
+    check(len(plan["ids"]) == 3 and "flow\\ b\\ " in plan["grep"] and "(?: @\\S+)*$" in plan["grep"], f"plan keeps trailing spaces and tag suffixes: {plan['grep']}")
+    (d / "plan.json").write_text(json.dumps(plan))
+    (d / "list-full.json").write_text(json.dumps(report(titles[:3])))
+    check(rs.validate(d / "plan.json", d / "list-full.json") == 3, "a complete listing validates")
+    (d / "list-partial.json").write_text(json.dumps(report(titles[:1])))
+    try:
+        rs.validate(d / "plan.json", d / "list-partial.json"); check(False, "1 of 3 must be rejected")
+    except ValueError as err:
+        check("REPLAY SELECTION INVALID" in str(err), str(err))
+    try:
+        rs.plan(str(d / "b.json"), str(d / "b.json"), side="candidate"); check(False, "an empty selection must never be planned")
+    except ValueError:
+        pass
+    # base cache: a misspelled or empty selection is invalid BEFORE any test runs (and replaces a stale success receipt)
+    bc = e.mod("base_cache")
+    br = Path(tempfile.mkdtemp(prefix="bcv-", dir=e.tmp))
+    (br / "tree/app/e2e/safety-net/specs").mkdir(parents=True)
+    bc.A, bc.C = br, br / "debt-campaign"; bc.CACHE = bc.C / "base-cache"; bc.PROJ = "app"
+    gi = lambda *x: subprocess.check_output(["git", "-C", str(br / "w"), *x], text=True, stderr=subprocess.DEVNULL).strip()
+    subprocess.check_call(["git", "init", "-q", str(br / "w")]); gi("config", "user.email", "t@example.invalid"); gi("config", "user.name", "t")
+    (br / "w/f").write_text("1"); gi("add", "."); gi("commit", "-qm", "c")
+    subprocess.check_call(["git", "init", "-q", "--bare", str(br / "repo.git")]); gi("push", "-q", str(br / "repo.git"), "HEAD:refs/heads/debt/main")
+    ran = []
+    ns = argparse.Namespace(kind="playwright", sha=gi("rev-parse", "HEAD"), specs=["e2e/safety-net/specs/typo.spec.ts"], workspace="", lane="1", tree=str(br / "tree"), out=str(br / "out.json"),
+                            item="t", lookup_only=False, no_cache=False)
+    (br / "out.json").write_text(json.dumps({"x::t": "passed"}))
+    rc, summary = bc.resolve(ns, lambda m: None, lambda *a: ran.append(a) or {})
+    check(rc == 1 and not ran and summary.get("invalid_files") and "(report errors)" in json.loads((br / "out.json").read_text()), f"invalid selection must run nothing and poison the receipt: {rc} {summary}")
+    # efficiency: every new rule fires on its data and names a fix category; a healthy window stays quiet
+    ef = e.mod("efficiency")
+    now = 10_000_000.0
+    t0 = {"n": 1, "item": "area-x", "item_kind": "area", "started": now - 3600, "ended": now - 3000, "outcome": "ok", "result_status": "landed", "summary": "", "gates": [], "timings": [],
+          "setup_errors": [], "cwd_errors": [], "replay_errors": []}
+    data = lambda turns, **kw: {"turns": turns, "chunks": [], "ledger": [], "logs": [], "capacity": [], "engine": [], "conc": list(k.CONCURRENCY), "state_conc": None, "lanes": {}, **kw}
+    check(not ef.analyze(data([t0]), 6 * 3600, now)["flags"], "a healthy window raised a flag")
+    bad = dict(t0, setup_errors=[{"log": "g.log", "ts": now - 3100}], cwd_errors=[{"log": "n.log", "ts": now - 3100}], replay_errors=[{"report": "c.json", "ts": now - 3100, "ids": ["f::t::p"]}])
+    rep = ef.analyze(data([bad], queued_scope_waits=[{"item": "area-x", "holder": "area-y", "ts": now - 60}], orphan_gates=[{"item": "area-x", "turn": 1, "units": ["j.service"]}]), 6 * 3600, now)
+    rules = {f.split()[1] for f in rep["flags"]}
+    check({"GATE_SETUP", "GATE_CWD", "REPLAY_SELECTION", "QUEUED_SCOPE", "ORPHAN_GATE"} <= rules and rules <= set(k.EFFICIENCY_FLAG_RULES), f"new flag rules: {rules}")
+    # the data gatherers behind QUEUED_SCOPE and ORPHAN_GATE (a fake driver: current ownership only)
+    items = {"a": {"id": "a", "kind": "area", "branch": "ba", "scope": ["x/"], "fu_chunks": [{"state": "active", "files": ["x/1"]}, {"state": "pending", "files": ["y/"]}], "fu_active": {"files": ["x/1"]}},
+             "b": {"id": "b", "kind": "area", "branch": "bb", "scope": ["y/q"], "fu_chunks": None}}
+    K = types.SimpleNamespace(overlaps=lambda a, b: True, overlap_scope=lambda it, other=None: k.overlap_scope(it), is_ratchet_file=lambda p: False)
+    qs = ef.queued_scope_waits(K, {"items": items}, [(100.0, "plan: a waits: files overlap with b")])
+    check(len(qs) == 1 and qs[0]["item"] == "a", f"queued-only wait not detected: {qs}")
+    K.overlap_scope = lambda it, other=None: ["x/1"] if it["id"] == "a" else ["x/1/z"]
+    check(not ef.queued_scope_waits(K, {"items": items}, [(100.0, "plan: a waits: files overlap with b")]), "a real overlap is not a queued-scope wait")
+    K2 = types.SimpleNamespace(capped_gate_jobs=lambda it, t: ["j.service"])
+    st = {"items": {"a": {"id": "a", "status": "pending", "turns": [{"n": 2, "capped": True, "outcome": "ok"}]}, "b": {"id": "b", "status": "pending", "turns": [{"n": 1, "outcome": "ok"}]}}}
+    og = ef.orphan_gates(K2, st)
+    check(len(og) == 1 and og[0]["item"] == "a", f"orphan gates: {og}")
+
+
 SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_proof_and_flake, sc_gate_static_rules,
              sc_gate_spelling_stored_literal_allowed, sc_gate_spelling_ui_copy_rejected_with_help, sc_gate_spelling_new_identifier_rejected,
              sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
@@ -1046,4 +1166,4 @@ SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_
              sc_watchdog_one_pass_wires, sc_memguard_never_kills_a_main_process, sc_overseer_report_is_verified,
              sc_install_units_and_deploy_kit, sc_lane_reservations, sc_campaign_driver_core,
              sc_campaign_throughput, sc_campaign_cleanup_phase, sc_campaign_handoff_chain, sc_campaign_ready_lands_compare_progress,
-             sc_campaign_hard_limit_tiers_and_cache, sc_campaign_efficiency_gates_preflight_caps]
+             sc_campaign_hard_limit_tiers_and_cache, sc_campaign_efficiency_gates_preflight_caps, sc_campaign_parallel_run_lessons]

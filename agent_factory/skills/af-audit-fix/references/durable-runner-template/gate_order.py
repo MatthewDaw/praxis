@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-fast gate order and gate timings for every chunk and area turn (row 138; template copy of the MVPVU debt campaign helper, wired as `campaign.py gate`).
+"""Fail-fast gate order and gate timings for every chunk and area turn (row 138; template copy of the debt campaign helper, wired as `campaign.py gate`).
 
 Order, cheapest first, stopping at the first failure:  typecheck -> unit -> debt (check:debt, lint, dead-code, overlap) -> browser.
 Why: a browser comparison costs 20 to 60 minutes; typecheck, related units and check:debt cost 1 to 8 and are the likeliest to fail.
@@ -14,6 +14,9 @@ A turn runs every gate through this helper (the turn dir comes from $DEBT_TURN_D
   campaign.py gate status [--tree DIR]                  the rows recorded for the current tree
 `--force WHY` on begin/run overrides a refusal and records the override (efficiency reports it). Rows go to <turn dir>/gate-timings.jsonl;
 `campaign.py efficiency` reads them (time to first failure vs total gate time, order violations).
+npm commands (`npm run|run-script|test|t|exec`) run at the npm PROJECT directory: when the tree root has no package.json the helper resolves the single
+manifest below it (GATE_NPM_SUBDIRS=comma,list pins the candidates; default: the one immediate child directory holding a package.json) and prints which it chose;
+none or several is a setup error (exit 2) BEFORE any compiler starts (efficiency rule GATE_CWD). The tree key still comes from --tree.
 The tree key is `git rev-parse HEAD^{tree}` of --tree (default: cwd), so a commit that changes no content does not reset the gates, and a merge does."""
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -117,12 +120,31 @@ def skip(tier, reason, tree=None, td=None):
     return 0
 
 
+def command_cwd(cmd, tree=None):
+    """npm must run at a manifest, while --tree still keys the Git evidence. Only direct npm run/test commands are resolved; any other command keeps its cwd."""
+    cwd = Path(tree or os.getcwd()).resolve()
+    if len(cmd) >= 2 and Path(cmd[0]).name == "npm" and cmd[1] in ("run", "run-script", "test", "t", "exec") and not (cwd / "package.json").is_file():
+        pinned = [x.strip() for x in os.environ.get("GATE_NPM_SUBDIRS", "").split(",") if x.strip()]
+        found = [cwd / x for x in pinned if (cwd / x / "package.json").is_file()] if pinned else \
+            [d for d in sorted(cwd.iterdir()) if d.is_dir() and not d.name.startswith(".") and d.name != "node_modules" and (d / "package.json").is_file()]
+        if len(found) == 1:
+            print("gate: npm project cwd resolved to " + str(found[0]), file=sys.stderr)
+            return str(found[0])
+        raise ValueError("gate: npm project cwd has no package.json: " + str(cwd))
+    return str(cwd)
+
+
 def run(name, tier, cmd, tree=None, force=None, td=None):
+    try:
+        cwd = command_cwd(cmd, tree)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
     rc = begin(name, tier, tree, force, td)
     if rc:
         return rc
     try:
-        rc = subprocess.call(cmd, cwd=str(tree) if tree else None)
+        rc = subprocess.call(cmd, cwd=cwd)
     finally:
         end(name, rc if isinstance(rc, int) else 1, td)
     return rc

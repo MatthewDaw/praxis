@@ -2,7 +2,8 @@
 """Candidate-vs-base gate comparison, test by test (debt campaign, 2026-12-03).
 
 A chunk or area passes a test gate when it introduces NO NEW failure relative to the unchanged base. A red base is never a reason to
-revert or to hold a landing: every test that fails on the base (or is listed in shared/debt/known-red-base.json) is excluded.
+revert or to hold a landing: a test that actually fails on this unchanged base is excluded.
+The known-red ledger is diagnostic history, never permission to ignore a current regression.
 
   gate_compare.py diff   --base B --cand C [--base-rerun R] [--cand-rerun R] [--known K] [--record-known --sha SHA] [--json OUT]
   gate_compare.py rerun-list --base B --cand C [--known K]      print the differing test ids (one per line) to re-run on BOTH trees
@@ -20,8 +21,11 @@ import argparse, json, os, sys, time
 from pathlib import Path
 
 A = Path(os.environ.get("DEBT_A") or os.environ.get("AUDIT_RUNNER_ROOT") or ".")   # the run directory
+STRIP = os.environ.get("GATE_STRIP_PREFIX", "")   # a path segment (e.g. "/app/") whose prefix is dropped from reporter file names so ids match across trees
 KNOWN = A / "shared/debt/known-red-base.json"
 BAD = {"failed", "timedout", "interrupted", "unexpected", "error"}
+PASS = {"passed", "expected"}
+SKIP = {"skipped", "pending", "todo", "disabled"}
 
 
 def load(p):
@@ -39,12 +43,13 @@ def load(p):
                         last = res[-1]["status"] if res else tst.get("status", "skipped")
                         if tst.get("status") == "skipped":
                             last = "skipped"
-                        out[f"{sp.get('file') or s.get('file', '')}::{' > '.join(t + [sp['title']])}::{tst.get('projectName', '')}"] = last
+                        name = (sp.get('file') or s.get('file', '')).split(STRIP)[-1] if STRIP else (sp.get('file') or s.get('file', ''))
+                        out[f"{name}::{' > '.join(t + [sp['title']])}::{tst.get('projectName', '')}"] = last
                 walk(s.get("suites", []), t)
         walk(d["suites"], [])
     elif isinstance(d, dict) and "testResults" in d:                # vitest / jest json reporter
         for f in d["testResults"]:
-            name = f.get("name", "").split("/mvpvu/")[-1]
+            name = f.get("name", "").split(STRIP)[-1] if STRIP else f.get("name", "")
             ars = f.get("assertionResults") or []
             if not ars and f.get("status") == "failed":
                 out[f"{name}::(file failed to collect)"] = "failed"
@@ -52,7 +57,10 @@ def load(p):
                 out[f"{name}::{a.get('fullName') or a.get('title')}"] = a.get("status", "failed")
     elif isinstance(d, dict):
         out = {str(k): (v if isinstance(v, str) else v.get("status", "failed")) for k, v in d.items()}
-    return out
+    if isinstance(d, dict) and d.get("errors") and "suites" in d:
+        out["(report errors)"] = "error"
+    # Playwright emits timedOut; compare canonical status spellings without altering test identities or evidence.
+    return {tid: status.lower() if isinstance(status, str) else status for tid, status in out.items()}
 
 
 def known():
@@ -72,7 +80,25 @@ def failing(res):
 
 def differing(base, cand, kn):
     bf = failing(base)
-    return sorted(t for t in failing(cand) if t not in bf and not is_known(t, kn) and base.get(t) != "failed")
+    return sorted(t for t in failing(cand) if t not in bf)
+
+
+def coverage_errors(base, cand):
+    errors = []
+    if not base or not cand:
+        errors.append("base and candidate must both contain executed test results")
+    for t, status in base.items():
+        if t not in cand:
+            errors.append(f"missing candidate test: {t}")
+        elif status not in SKIP and cand[t] in SKIP:
+            errors.append(f"candidate skipped a previously executed test: {t}")
+    for label, results in (("base", base), ("candidate", cand)):
+        if "(report errors)" in results:
+            errors.append(f"{label} report contains runner errors")
+        for t, status in results.items():
+            if status not in BAD | PASS | SKIP:
+                errors.append(f"unknown {label} status {status!r}: {t}")
+    return errors
 
 
 def record(ids, sha, why):
@@ -104,6 +130,7 @@ def main():
     if a.cmd == "known":
         print(json.dumps(known(), indent=1)); return 0
     base, cand, kn = load(a.base), load(a.cand), known()
+    coverage = coverage_errors(base, cand)
     diff = differing(base, cand, kn)
     if a.cmd == "rerun-list":
         print("\n".join(diff)); return 0
@@ -116,27 +143,34 @@ def main():
         if src != "live":
             print(f"GATE FAIL: --base-rerun {a.base_rerun} was produced from the base-result cache (source {src}); the one rerun of a differing test must be live on the base"); return 1
     bre, cre = load(a.base_rerun), load(a.cand_rerun)
-    real, flaky, basered, pending = [], [], [], []
+    real, flaky, basered, pending, replay_errors = [], [], [], [], []
     for t in diff:
-        if not cre:
+        if t not in cre or t not in bre:
             pending.append(t)
+            if a.base_rerun or a.cand_rerun:
+                replay_errors.append(t)
         elif cre.get(t) in BAD:
-            if bre and bre.get(t) in BAD:
+            if bre.get(t) in BAD:
                 basered.append(t)
-            elif bre and t in bre:
+            elif bre.get(t) in PASS:
                 real.append(t)
             else:
                 pending.append(t)
-        else:
+        elif cre.get(t) in PASS and bre.get(t) in BAD | PASS:
             flaky.append(t)
+        else:
+            pending.append(t)
     if a.record_known and basered:
         record(basered, a.sha, "failed on the unchanged base AND the candidate on the rerun (base-red)")
-    rep = {"base_failing": len(failing(base)), "cand_failing": len(failing(cand)), "known_red_excluded": sum(1 for t in failing(cand) if is_known(t, kn)),
+    rep = {"base_failing": len(failing(base)), "cand_failing": len(failing(cand)), "known_red_excluded": 0, "coverage_errors": coverage,
            "differing": diff, "real_regressions": real, "flaky_cleared": flaky, "base_red_recorded": basered if a.record_known else [], "base_red": basered,
-           "needs_rerun": pending, "fixed_by_candidate": sorted(t for t in failing(base) if cand.get(t) not in BAD and t in cand)}
+           "needs_rerun": pending, "rerun_coverage_errors": replay_errors,
+           "fixed_by_candidate": sorted(t for t in failing(base) if cand.get(t) in PASS)}
     if a.json:
         Path(a.json).write_text(json.dumps(rep, indent=1))
     print(json.dumps({k: (v if not isinstance(v, list) else v[:25]) for k, v in rep.items()}, indent=1))
+    if coverage:
+        print(f"GATE FAIL: {len(coverage)} coverage error(s); preserve every baseline test and execute both reports"); return 1
     if real:
         print(f"GATE FAIL: {len(real)} real regression(s) (fail on the candidate rerun, pass on the base rerun)"); return 1
     if pending:

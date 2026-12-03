@@ -269,3 +269,21 @@ up on ideas like that so that next time I ask there won't be any obvious ways to
      2500 MB per started turn, 1500 MB per young turn).
   6. *Disjoint targets*: no two concurrent chunks of any kind may hold overlapping files (cleanup vs cleanup and cleanup vs follow-up included); an idle holder blocks only if it took
      its files earlier, so two idle holders never wait on each other.
+
+## Throughput V: what running jobs in parallel taught, ported back by the doctor (row 139, 2026-12-03)
+
+Five generic fixes a run's doctor made in one afternoon, now in the template (each with a FLAG rule in `efficiency.py` so the next run is told about it):
+
+- **Capped model with live host gates (ORPHAN_GATE)**: a model turn that hits its cap while supervised host jobs still run must not release the item's lane and files.
+  `campaign_core.capped_gate_recovery` / `gate_wait_state` turn the requeue into a gate wait that keeps the ORIGINAL job receipts (an unknown-verdict checkpoint: no gate is inferred
+  passed, failure history is kept, the continuation verifies each receipt's source against the current candidate and latest main).
+- **Follow-up ownership and queued scope (QUEUED_SCOPE)**: a split area owns only its ACTIVE follow-up chunk plus the files its branch really edits (`overlap_scope`); queued families are
+  future work. Two whole areas that both have commits collide only on files both really changed (`areas_overlap`).
+- **npm project directory (GATE_CWD)**: a Git worktree root can sit above `package.json`. `gate_order.py run` resolves the single nested manifest (`GATE_NPM_SUBDIRS` pins it) or fails with
+  exit 2 BEFORE a compiler starts; the Git tree key stays on `--tree`. Together with the `--` CLI fix, setup failures are flagged from gate logs (GATE_SETUP).
+- **Silent partial replay (REPLAY_SELECTION)**: `replay_selection.py` generates selectors from reporter identities (tags, trailing spaces preserved), validates the whole `--list` census before
+  any browser starts, keeps completed paired evidence and runs only identities missing on each tree. `gate_compare.py` now rejects missing or skipped coverage, canonicalizes statuses and
+  never lets the known-red ledger excuse a current regression. `base_cache.py` validates the whole selection first and runs misses in checkpointed batches (`TEST_FULL_CENSUS=1`).
+- **Retry classification**: `campaign_core.revert_outcome` retries only infrastructure or base failures. A candidate regression is never retried, passing-gate detail ('executed base') is not
+  failure evidence, and 'no new regressions' is not a finding.
+
