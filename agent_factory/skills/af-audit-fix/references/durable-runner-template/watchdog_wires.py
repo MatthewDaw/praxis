@@ -21,6 +21,8 @@ under strict rate limits. Wires (each earned by an outage, see ../incident-ledge
   disk             WSL free space AND the Windows host drive (df inside WSL is the virtual disk, not C:; when C: fills
                    the distro dies). Below a stop line repair writers pause AND the overseer is started: a disk pause
                    is never a silent "expected" state (one run sat paused 6 h on a line set above the real free space)
+  lane-reserved    not a wire: while shared/lane-reservations.json reserves a lane, sctl never starts, stops or restarts
+                   its units and timer-down skips them (pipeline_core.lane_reservation, row 124)
   memory           below the floor, the memory guard (memguard.py) kills the largest child process of a repair or
                    gate unit, never a unit's main process
 
@@ -242,7 +244,14 @@ def mem_available_mb() -> int:
     return 10 ** 6
 
 
+_RESERVE_ROOT: Path | None = None   # set by one_pass: the run whose lane reservations sctl honours
+
+
 def sctl(*args: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    """systemctl --user. A mutating verb on a reserved lane's unit is not run (row 124); read-only queries always are."""
+    hit = core.reserved_systemctl(_RESERVE_ROOT, args) if _RESERVE_ROOT else None
+    if hit:
+        return subprocess.CompletedProcess(["systemctl", "--user", *args], 0, "", f"lane {hit[0]} is reserved by {hit[1].get('owner')}")
     return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=timeout)
 
 
@@ -277,6 +286,8 @@ def journal_runs(prefix: str) -> tuple[list, list]:
 
 # ---- one pass -------------------------------------------------------------------------------------
 def one_pass(root: Path) -> list[str]:
+    global _RESERVE_ROOT
+    _RESERVE_ROOT = Path(root)
     p = core.Pipeline(root)
     prefix = p.cfg["unit_prefix"]
     sh = p.sh
@@ -300,6 +311,8 @@ def one_pass(root: Path) -> list[str]:
         if timer == "repair" and p.paused():
             continue   # the repair timer is stopped on purpose during a deliberate pause (row 123)
         unit = f"{prefix}-{timer}.timer"
+        if core.reserved_systemctl(root, ["start", unit]):
+            continue   # a reserved lane's supervisor timer belongs to its owner (row 124)
         if sctl("is-active", unit).stdout.strip() != "active":
             sctl("start", unit)
             actions.append(f"timer-down: started {unit}")

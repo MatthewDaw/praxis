@@ -154,6 +154,9 @@ class Runner:
     def stack(self, action: str, lane, tip: str = "") -> bool:
         if not self.cfg["stack_cmd"]:
             return True
+        if action not in ("health", "status", "origin") and (hold := self.p.lane_reserved(lane)) is not None:
+            self.log(f"lane {lane}: reserved by {hold.get('owner')}; stack {action} not run")   # row 124
+            return False
         r = subprocess.run([*self.cfg["stack_cmd"], action, str(lane), *([tip] if tip else [])], capture_output=True,
                            text=True, cwd=self.root, timeout=1800)
         if r.returncode:
@@ -171,6 +174,9 @@ class Runner:
         out = {"verdicts": {}, "stalled": {}}
         if not cases:
             return out
+        if (hold := self.p.lane_reserved(lane)) is not None:
+            return {"verdicts": {}, "stalled": {c: f"lane {lane} is reserved by {hold.get('owner')} (not infrastructure; rerun when released)"
+                                                for c in cases}}
         if not self.stack("start", lane, tip) or not self.stack("health", lane, tip):
             out["stalled"] = {c: f"lane {lane} stack not healthy at {tip[:12]} (infrastructure)" for c in cases}
             return out
@@ -234,7 +240,10 @@ class Runner:
     def run_windows(self, tip: str, cases: list[str], lanes: list) -> dict:
         """Split cases into windows (window.min-max per lane) and run the lanes in parallel."""
         w = self.p.cfg["window"]
-        lanes = lanes[: max(1, -(-len(cases) // int(w["min"])))]
+        free = [ln for ln in lanes if self.p.lane_reserved(ln) is None]   # a reserved lane is never given a window (row 124)
+        if not free:
+            return {"verdicts": {}, "stalled": {c: "every recheck lane is reserved by another owner" for c in cases}}
+        lanes = free[: max(1, -(-len(cases) // int(w["min"])))]
         size = max(int(w["min"]), min(int(w["max"]), -(-len(cases) // len(lanes))))
         merged = {"verdicts": {}, "stalled": {}}
         pending = [cases[i:i + size] for i in range(0, len(cases), size)]

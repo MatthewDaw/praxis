@@ -43,6 +43,10 @@ applies to hands-on repairs too. Details in `review-and-verification.md`.
 - A writer summary that says it ran out of time or gave up is never a no-change result (row 120). Writer drivers
   call `Pipeline.refresh_repair_fixtures()` before every writer or hands-on turn, so the reused repair stack gets a
   new fixture seed in place (`lane-stack.sh fixtures`, row 122).
+- Lane reservations (row 124): `shared/lane-reservations.json` hands a lane's stack to other work (a refactor agent) during a
+  deliberate pause. A reserved lane is never started, stopped, restarted, rebuilt or re-provisioned by the pipeline; the
+  recheck runner gives it no window (its cases wait uncharged), `refresh_repair_fixtures` skips it, and `lane-stack.sh`
+  refuses with exit 3. Read-only queries still answer. Releasing = removing the entry.
 - A no-change or cannot-reproduce result on a convergence case is routed to a browser recheck on the tip (pass
   closes it as passed; fail requeues it with the fresh evidence and a "the failure reproduces" note), never
   rejected and requeued blind.

@@ -70,7 +70,7 @@ turn killed a workflow after 10 minutes; Tailscale drops killed held ssh jobs; a
 
 | File | Role |
 |---|---|
-| `pipeline_core.py` | The decision rules: attempts and the convergence rule, cannot-reproduce, no-change routing, verify-first, gate mechanical rules, hands-on leases, writer count by memory, triage, final pass in rounds, completion guard, status lines, final summary. automatic hands-on turns (`handson_tick`, row 116), the verification guard (`unclean_cases`, `reopen_unclean`, rows 120-121), the deliberate pause (`paused`, row 123), `refresh_repair_fixtures` (row 122). `status`, `blockers`, `unclean`, `complete-check`, `release-hands-on`, `handson-plan` CLI |
+| `pipeline_core.py` | The decision rules: attempts and the convergence rule, cannot-reproduce, no-change routing, verify-first, gate mechanical rules, hands-on leases, writer count by memory, triage, final pass in rounds, completion guard, status lines, final summary. automatic hands-on turns (`handson_tick`, row 116), the verification guard (`unclean_cases`, `reopen_unclean`, rows 120-121), the deliberate pause (`paused`, row 123), lane reservations (`lane_reservation`, `reserved_systemctl`, `lane-reserved` CLI, row 124), `refresh_repair_fixtures` (row 122). `status`, `blockers`, `unclean`, `complete-check`, `release-hands-on`, `handson-plan` CLI |
 | `watchdog_wires.py` | One watchdog pass (timer, every 30 s): guard heartbeat, timer-down, disk (Linux AND the Windows host drive), hands-on-stale, crash-loop, tip-health, no-progress; starts the overseer under rate limits |
 | `watchdog-guard.sh` | Independent second layer: restarts the watchdog when its heartbeat is stale; restores an unparsable watchdog from backup |
 | `memguard.py` | Memory guard: below the floor, kill the largest child of a repair turn or gate check (never a unit's main process) |
@@ -82,7 +82,7 @@ turn killed a workflow after 10 minutes; Tailscale drops killed held ssh jobs; a
 | `prompts/worker-rules.md`, `prompts/review-rules.md`, `owner-rules.example.md`, `pipeline.example.json` | Writer and reviewer prompts with the owner-rules slot; the config every script reads |
 | `landing_gate.py`, `gate.example.json`, `prompts/review-fix.md`, `systemd/PREFIX-gate@.service` | The landing gate (see below) |
 | `recheck_runner.py`, `recheck.example.json`, `prompts/checker-turn.md`, `prompts/checker-rules.md`, `systemd/PREFIX-recheck.{service,timer}` | Normal rechecks and the final pass in rounds (see below) |
-| `lane-stack.sh`, `stack-hooks.example.sh` | One lane's disposable stack: ports per lane, start/health/stop, the project's hooks |
+| `lane-stack.sh`, `stack-hooks.example.sh` | One lane's disposable stack: ports per lane, start/health/stop, the project's hooks; refuses start/stop/fixtures on a reserved lane (exit 3, row 124) |
 | `fixture_kit.py`, `fixtures.example.json` | Phase 0 probe and provisioner contract; writes the readiness record Praxis checks |
 | `deploy-kit.sh` | The install discipline: replay-test on the staging copy, verified backup, atomic move, ops-notes undo line |
 | `fake_project.py`, `replay_kit_scenarios.py` | A fake project (git repo, stub test runner, reviewer, review-fix turn, checker, stack hooks) and the scenarios that drive every reusable piece through it; replay-test runs them |
@@ -200,5 +200,6 @@ first-run dialogs (folder trust, surveys) in the config directory the units use;
 | Preflight | `bin/host-preflight.sh` (all PASS) |
 | Status | `python3 bin/pipeline_core.py --root <root> status`; `tail shared/watchdog.log shared/overseer.log` |
 | Pause writers | `touch shared/repair-paused` |
+| Hand a lane to other work | during a deliberate pause write `shared/lane-reservations.json` `{"lanes": {"<n>": {"owner", "purpose", "since"}}}`; the balancer-side paths (recheck runner, watchdog systemctl and timer-down, `lane-stack.sh`, repair-stack fixture refresh) then never start, stop, restart, rebuild or re-provision lane N or its `lane@N`/`sup@N`/`recheck@N` units; `health`, `status`, `origin`, `is-active`, `show` still work. Release: delete the lane's entry (`jq 'del(.lanes["N"])'`); the next call handles it normally (row 124) |
 | Overseer now | `systemctl --user start <prefix>-overseer.service` |
 | Stop | `systemctl --user disable --now <prefix>-{repair,recheck,watchdog,guard,overseer}.timer`, then `bin/lane-stack.sh stop N` per lane |

@@ -673,6 +673,75 @@ def sc_install_units_and_deploy_kit(e):
     check(d.returncode != 0 and "macOS metadata" in d.stderr, "resource-fork files refused")
 
 
+def sc_lane_reservations(e):
+    """Row 124: shared/lane-reservations.json hands a lane to other work during a pause. While reserved, the stack script, the
+    recheck runner, the watchdog's systemctl and the repair-stack fixture refresh start, stop, restart, rebuild or re-provision
+    nothing on it, read-only queries still answer, and releasing the entry restores normal handling on the next call."""
+    fp = e.fake()
+    cfg = fp.recheck_setup()
+    root = fp.root
+    reserve = lambda *lanes: e.core.wj(root / "shared" / "lane-reservations.json", {"lanes": {
+        str(n): {"owner": "refactor agents", "purpose": "debt work", "since": "2026-12-02"} for n in lanes}})
+    release = lambda: (root / "shared" / "lane-reservations.json").unlink()
+    ls = lambda *a: subprocess.run(["bash", str(e.bindir / "lane-stack.sh"), *a], capture_output=True, text=True)
+    _, r = runner(e, fp)
+    p = r.p
+    try:
+        # stack script: a reserved lane is never started, stopped or re-provisioned; health/status/origin still answer
+        check(ls("start", "3", fp.pin).returncode == 0, "an unreserved lane starts")
+        reserve(3, 1)
+        for verb in (("stop", "3"), ("fixtures", "3"), ("start", "3", fp.pin)):
+            out = ls(*verb)
+            check(out.returncode == 3 and "reserved" in out.stderr, f"lane-stack {verb[0]} on a reserved lane must refuse: {out.returncode} {out.stderr}")
+        check(ls("health", "3", fp.pin).returncode == 0 and "healthy" in ls("status", "3").stdout, "the reserved stack was left running and is readable")
+        check(ls("origin", "3").stdout.strip().endswith(":20030"), "origin is a read-only query")
+        ls_start1 = ls("start", "1", fp.pin)
+        check(ls_start1.returncode == 3 and not (root / "lanes/1").exists(), "a reserved lane that was never built is not built")
+        # recheck runner: no window on a reserved lane; its cases are rerun later, never charged
+        for c in ("A", "B", "C"):
+            landed(e, p, c)
+        fp.plan_checks({"A": "passed", "B": "passed", "C": "passed"})
+        r.tick()
+        check(not fp.checked() and not (root / "lanes/1").exists(), f"the recheck must not touch the reserved lane: {fp.checked()}")
+        st = p.recheck()["cases"]
+        check(all(st[c]["state"] == "landed" and "reserved" in st[c].get("last_stall", "") and not st[c].get("rechecks") for c in "ABC"),
+              f"cases wait, uncharged: {st}")
+        check(r.stack("stop", 3) is False and ls("health", "3", fp.pin).returncode == 0, "runner.stack stop on a reserved lane is refused")
+        # watchdog: a mutating systemctl verb on a reserved lane's unit is never run; reads and other lanes are
+        env = {**stub_path(e, {}), "AUDIT_RUNNER_ROOT": str(root)}
+        probe = ("import sys; sys.path.insert(0, sys.argv[1]); import watchdog_wires as w; from pathlib import Path; w._RESERVE_ROOT = Path(sys.argv[2]); "
+                 "[w.sctl(*a) for a in (('restart','P-lane@3.service'), ('stop','P-sup@1.timer'), ('start','--now','P-recheck@3.service'), "
+                 "('is-active','P-lane@3.service'), ('show','P-lane@3.service'), ('restart','P-lane@4.service'))]")
+        subprocess.run([sys.executable, "-c", probe, str(e.bindir), str(root)], env=env, check=True, capture_output=True)
+        log = (e.tmp / "stub.log").read_text()
+        check("restart P-lane@3" not in log and "stop P-sup@1" not in log and "P-recheck@3" not in log, f"watchdog touched a reserved lane: {log}")
+        check("is-active P-lane@3" in log and "show P-lane@3" in log and "restart P-lane@4" in log, f"reads and unreserved lanes must pass: {log}")
+        # watchdog one pass: timer-down does not restart a reserved lane's supervisor timer
+        e.core.wj(root / "pipeline.json", {**fp.pipeline_cfg, "unit_prefix": "P", "disk": {"linux_stop_gb": 0, "host_stop_gb": 0},
+                                           "timers": ["repair", "sup@3", "sup@4"]})
+        (e.tmp / "stub.log").write_text("")
+        subprocess.run([sys.executable, str(e.bindir / "watchdog_wires.py")], env=env, capture_output=True, text=True, timeout=60)
+        log = (e.tmp / "stub.log").read_text()
+        check("start P-sup@3.timer" not in log and "start P-sup@4.timer" in log and "start P-repair.timer" in log,
+              f"timer-down must skip only the reserved lane's timer: {log}")
+        # repair-stack fixture refresh
+        calls = []
+        rp = e.core.Pipeline(root, {"repair_stack": {"cmd": ["x"], "lane": 3}})
+        fake_run = lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        check(rp.refresh_repair_fixtures(fake_run) is None and not calls, "a reserved repair stack is not re-provisioned")
+        # release: normal handling returns on the next call
+        release()
+        check(ls("stop", "3").returncode == 0 and ls("health", "3", fp.pin).returncode != 0, "released: the stack script stops it again")
+        check(rp.refresh_repair_fixtures(fake_run) is None and len(calls) == 1, "released: the fixture refresh runs again")
+        subprocess.run([sys.executable, "-c", probe, str(e.bindir), str(root)], env=env, check=True, capture_output=True)
+        check("restart P-lane@3" in (e.tmp / "stub.log").read_text(), "released: the watchdog restarts the lane again")
+        r.tick()
+        check({c["case"] for c in fp.checked()} >= {"A", "B", "C"}, "released: the recheck sweeps its cases on the lane")
+        check(all(p.recheck()["cases"][c]["state"] == "repaired" for c in "ABC"), "released: the cases reach their verdicts")
+    finally:
+        fp.stop_lanes()
+
+
 SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_proof_and_flake, sc_gate_static_rules,
              sc_gate_spelling_stored_literal_allowed, sc_gate_spelling_ui_copy_rejected_with_help, sc_gate_spelling_new_identifier_rejected,
              sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
@@ -680,4 +749,4 @@ SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_
              sc_recheck_normal_hold_release_and_neighbors, sc_recheck_rounds_runner, sc_recheck_broken_stack_is_infra,
              sc_recheck_memory_sustained_and_triage, sc_lane_stack_hooks, sc_sweep_sees_current_scenario_and_fixtures, sc_fixture_kit_contract,
              sc_watchdog_one_pass_wires, sc_memguard_never_kills_a_main_process, sc_overseer_report_is_verified,
-             sc_install_units_and_deploy_kit]
+             sc_install_units_and_deploy_kit, sc_lane_reservations]

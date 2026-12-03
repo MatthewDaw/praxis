@@ -13,6 +13,8 @@
 # stopped by PID from state/pids, never by pattern (pattern kills hit other agents' work; row 50).
 # Ports: $STACK_BASE_PORT + LANE * $STACK_PORTS_PER_LANE + offset (web 0, api 1, db 2, worker 3, extra 4..).
 # Exit 0 = done. `start` is idempotent: a healthy stack already at TIP is left alone.
+# Lane reservations (row 124): while shared/lane-reservations.json reserves LANE, start|stop|fixtures refuse (exit 3) and touch
+# nothing; health|status|origin still answer. Remove the lane's entry to release it.
 # `fixtures` (row 122): re-provision a HEALTHY stack in place when $STACK_FIXTURE_FILES changed (a no-op otherwise). Writer
 # drivers run it before every writer turn (Pipeline.refresh_repair_fixtures), because the repair stack serves a writer's
 # worktree for hours and is never `start`ed again, so a new seed never reached it.
@@ -29,6 +31,11 @@ BASE=$((STACK_BASE_PORT + LANE * STACK_PORTS_PER_LANE))
 PORT_WEB=$BASE PORT_API=$((BASE + 1)) PORT_DB=$((BASE + 2)) PORT_WORKER=$((BASE + 3))
 ORIGIN=http://127.0.0.1:$PORT_WEB
 export ROOT LANE LANE_DIR TIP STACK_REPO PORT_WEB PORT_API PORT_DB PORT_WORKER ORIGIN
+case $CMD in start|stop|fixtures)
+  if hold=$(python3 "$(dirname "${BASH_SOURCE[0]}")/pipeline_core.py" --root "$ROOT" lane-reserved "$LANE" 2>/dev/null); then
+    echo "$(date +%Y-%m-%dT%H:%M:%S%z) lane $LANE: reserved $hold; $CMD refused, nothing touched" >&2; exit 3
+  fi ;;
+esac
 umask 077
 mkdir -p "$LANE_DIR"/{state,private,logs,tmp}
 log() { echo "$(date +%Y-%m-%dT%H:%M:%S%z) lane $LANE: $*" | tee -a "$LANE_DIR/logs/lane-stack.log" >&2; }

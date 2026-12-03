@@ -20,6 +20,8 @@ State lives under <root>/shared as small JSON files, so a crash or restart resum
   tracked-cases.json       {"cases": [...]} every case the run promised to settle (a regression lease joins it)
   handson-heartbeat/<case> touched by whoever repairs a hands-on case (a coordinator, or the driver of an automatic
                            hands-on turn while that turn runs)
+  lane-reservations.json   {"lanes": {"<n>": {"owner", "purpose", "since"}}}: a reserved lane belongs to its owner; no pipeline
+                           path starts, stops, restarts, rebuilds or re-provisions it (lane_reservation, row 124)
   stack-hold.json          {"until"}: automatic writers wait (a hands-on repair owns the verification stack)
   sweep-hold.json          {"until", "why"}: the next sweep waits (e.g. a shared root-cause fix is landing)
   run-complete.json        written only by complete_check() when completion_blockers() is empty
@@ -137,6 +139,38 @@ def _norm(text) -> str:
 TIMING_CLAUSE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s|secs?|seconds?)\b", re.I)
 
 
+# ---- lane reservations (row 124) --------------------------------------------------------------------
+# shared/lane-reservations.json {"lanes": {"<n>": {"owner", "purpose", "since"}}} hands a lane's stack to other work (a refactor
+# agent, say) during a deliberate pause. While a lane is reserved NO pipeline path starts, stops, restarts, enables, kills,
+# rebuilds or re-provisions it or its units. Every lane-touching path asks the helpers below (lane-stack.sh asks through this
+# file's `lane-reserved` command); read-only queries (is-active, show, health, status, origin) still work. Release = remove
+# the lane's entry; the very next pass handles it normally again.
+RESERVATIONS_FILE = "lane-reservations.json"
+SYSTEMCTL_MUTATING = {"start", "stop", "restart", "try-restart", "reload-or-restart", "enable", "disable", "kill",
+                      "reset-failed", "mask", "unmask"}
+LANE_UNIT = re.compile(r"-(?:lane|sup|recheck)@(\d+)\.(?:service|timer)$")
+
+
+def lane_reservation(root, lane) -> dict | None:
+    """The reservation entry of `lane` ({} for an entry with no fields: it still reserves), or None. An unreadable file reserves nothing."""
+    lanes = rj(Path(root) / "shared" / RESERVATIONS_FILE, {}).get("lanes")
+    if not isinstance(lanes, dict) or str(lane) not in lanes:
+        return None
+    return lanes[str(lane)] if isinstance(lanes[str(lane)], dict) else {}
+
+
+def reserved_systemctl(root, args) -> tuple[str, dict] | None:
+    """(lane, entry) when this `systemctl --user <args>` call would change a unit of a reserved lane, else None."""
+    words = [str(a) for a in args if not str(a).startswith("-")]
+    if not words or words[0] not in SYSTEMCTL_MUTATING:
+        return None
+    for unit in words[1:]:
+        m = LANE_UNIT.search(unit)
+        if m and (entry := lane_reservation(root, m.group(1))) is not None:
+            return m.group(1), entry
+    return None
+
+
 def recheck_steps(hand: dict) -> dict:
     """What verify-first must replay verbatim: the role, viewport, route, expected text and steps of the handoff's
     latest failing result, with model-selection ("model: ...") lines dropped."""
@@ -219,6 +253,10 @@ class Pipeline:
         self.complete_file = self.sh / "run-complete.json"
         self.blockers_file = self.sh / "completion-blockers.json"
         self.pause_file = self.sh / "deliberate-pause.json"   # row 123: an owner's deliberate pause (see paused())
+
+    def lane_reserved(self, lane) -> dict | None:
+        """The reservation entry of a lane another party owns (see lane_reservation), or None."""
+        return lane_reservation(self.root, lane)
 
     def paused(self) -> dict | None:
         """The owner's deliberate pause (shared/deliberate-pause.json {"since", "why", "by", "resume"}), or None. While it exists and no
@@ -1140,6 +1178,8 @@ class Pipeline:
         rs = self.cfg.get("repair_stack") or {}
         if not rs.get("cmd") or rs.get("lane") is None:
             return None
+        if self.lane_reserved(rs["lane"]) is not None:
+            return None   # a reserved lane is not re-provisioned (row 124)
         import subprocess
         r = (run or subprocess.run)([*rs["cmd"], "fixtures", str(rs["lane"])], capture_output=True, text=True, cwd=self.root)
         if r.returncode:
@@ -1227,8 +1267,15 @@ def main(argv=None) -> int:
     rej.add_argument("--loads", type=float, nargs="+", required=True, help="measured content-ready loads, seconds")
     rej.add_argument("--tip")
     sub.add_parser("checker-rules")
+    lr = sub.add_parser("lane-reserved", help="exit 0 and print the entry when the lane is reserved, 1 otherwise (read-only)")
+    lr.add_argument("lane")
     args = parser.parse_args(argv)
     p = Pipeline(args.root)
+    if args.cmd == "lane-reserved":
+        entry = p.lane_reserved(args.lane)
+        if entry is not None:
+            print(json.dumps(entry))
+        return 0 if entry is not None else 1
     if args.cmd == "rejudge-speed":
         why = p.rejudge_speed_pass(args.case, args.loads, args.tip)
         print(f"closed as passed: {why}" if why else "not re-judged (no target for the route, or a load over it)")
