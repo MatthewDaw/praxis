@@ -742,6 +742,68 @@ def sc_lane_reservations(e):
         fp.stop_lanes()
 
 
+def sc_campaign_driver_core(e):
+    """Rows 125-127: a campaign turn's prompt renders by one pass of plain replacement (braces in values survive); the same failure
+    signature twice on the default model escalates, a regression of a fixed signature escalates, two strong-model failures park;
+    phases are derived and idempotent; lessons append deduplicated; a held hand-off is never worked twice."""
+    k = e.mod("campaign_core")
+    out = k.render("{{A}} / {{B}}", {"A": '`.set({ status: "x" })`', "B": "{{A}}"})
+    check(out == '`.set({ status: "x" })` / {{A}}', f"render rescanned or altered a value: {out}")
+    try:
+        k.render("{{MISSING}}", {})
+        raise AssertionError("an unknown placeholder rendered")
+    except ValueError:
+        pass
+    s1 = k.make_sig("jobs", ["web/src/Job.tsx"], "typecheck", "TS2322 at line 42 (abc1234def) /tmp/a/b.ts")
+    s2 = k.make_sig("jobs", ["other/Job.tsx"], "typecheck ", "TS2322 at line 7 (ffee998877) /x/b.ts")
+    check(s1 == s2, f"one failure, two signatures: {s1} / {s2}")
+    D, S = k.DEFAULT_MODEL, k.STRONG_MODEL
+    t = [{"model": D, "outcome": "failed", "sig": s1}]
+    check(k.choose_model(t)[0] == D, "escalated after one failure")
+    t.append({"model": D, "outcome": "failed", "sig": s2})
+    check(k.choose_model(t)[0] == S, "the same signature twice did not escalate")
+    check(k.choose_model(t + [{"model": S, "outcome": "ok"}])[0] == D, "a good turn did not reset the escalation")
+    check(k.choose_model([{"model": D, "outcome": "failed", "sig": "a"}, {"model": D, "outcome": "failed", "sig": "b"}])[0] == D, "different signatures escalated")
+    check(k.choose_model([], regression=s1)[0] == S, "a regression did not escalate")
+    check(k.should_park(t + [{"model": S, "outcome": "failed", "sig": s1}]) is None, "parked after one strong failure")
+    check("failed 2x" in (k.should_park(t + [{"model": S, "outcome": "failed", "sig": s1}] * 2) or ""), "two strong failures did not park")
+    root = e.tmp / "campaign"
+    root.mkdir(parents=True, exist_ok=True)
+    led = k.SignatureLedger(root / "sigs.jsonl")
+    led.failure(s1, "jobs", D, 1, files=["web/src/Job.tsx"], tried="first try")
+    check(not led.is_regression(s1) and led.prior("other", scope=["web/src/"])[0]["tried"] == "first try", "prior failures by scope not found")
+    led.fixed(s1, "jobs")
+    check(led.is_regression(s2), "a fixed signature failing again is not a regression")
+    phases = [("work", ["a", "b"]), ("gate", ["g"]), ("finish", ["f"])]
+    st = {"a": "done", "b": "pending", "g": "pending", "f": "pending"}
+    check(k.compute_phase(st, phases) == "work" == k.compute_phase(st, phases), "phase not idempotent")
+    st["b"] = "done"
+    check(k.compute_phase(st, phases) == "gate", "phase did not advance")
+    st.update(g="done", f="done")
+    check(k.compute_phase(st, phases) == "done", "not done")
+    les = k.LessonsLedger(root / "lessons.md")
+    (root / "lessons.md").write_text("- L001 [general] alpha {x} beta (evidence: a)\n- L002 [jobs] cancel overwrote (evidence: b)\n")
+    check(les.append([{"text": "Alpha {x}  beta"}, {"text": "gamma 12", "tags": ["jobs"]}, "gamma 99"], "test") == 1, "lesson dedupe wrong")
+    rel = les.relevant(["jobs"])
+    check(any("L001" in l for l in rel) and any("L002" in l for l in rel) and any("L003" in l for l in rel), f"relevant lessons wrong: {rel}")
+    hb, note = root / "x.heartbeat", root / "x.md"
+    hb.write_text("")
+    note.write_text("working")
+    check(k.hand_off_held(hb, note)[0], "a fresh heartbeat is not held")
+    note.write_text("STOPPED")
+    check(not k.hand_off_held(hb, note)[0], "a STOPPED note is held")
+    note.write_text("working")
+    check(not k.hand_off_held(hb, note, taken_over=time.time() + 60)[0], "a heartbeat older than the takeover re-held the item")
+    td = root / "turn"
+    td.mkdir()
+    (td / "events.jsonl").write_text("")
+    check(k.classify_turn(td)[0] == "infra", "a turn that never reached the model is charged")
+    (td / "events.jsonl").write_text('{"type":"system"}\n')
+    check(k.classify_turn(td)[0] == "failed", "a turn without result.json is not a failure")
+    (td / "result.json").write_text(json.dumps({"status": "progress", "summary": "s"}))
+    check(k.classify_turn(td)[0] == "ok", "a progress result is not ok")
+
+
 SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_proof_and_flake, sc_gate_static_rules,
              sc_gate_spelling_stored_literal_allowed, sc_gate_spelling_ui_copy_rejected_with_help, sc_gate_spelling_new_identifier_rejected,
              sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
@@ -749,4 +811,4 @@ SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_
              sc_recheck_normal_hold_release_and_neighbors, sc_recheck_rounds_runner, sc_recheck_broken_stack_is_infra,
              sc_recheck_memory_sustained_and_triage, sc_lane_stack_hooks, sc_sweep_sees_current_scenario_and_fixtures, sc_fixture_kit_contract,
              sc_watchdog_one_pass_wires, sc_memguard_never_kills_a_main_process, sc_overseer_report_is_verified,
-             sc_install_units_and_deploy_kit, sc_lane_reservations]
+             sc_install_units_and_deploy_kit, sc_lane_reservations, sc_campaign_driver_core]
