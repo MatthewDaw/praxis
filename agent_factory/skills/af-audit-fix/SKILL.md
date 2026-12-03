@@ -8,6 +8,8 @@ description: Run an evidence-backed audit of a deployed website, record feature 
 Use the same workflow with Codex or Claude. Engine selection changes the launcher,
 never coverage requirements or verdicts. Read [runners.md](references/runners.md)
 for installation, engine selection and unattended launch details.
+A durable runner can also choose the engine per role from one file with an automatic, logged
+Claude fallback (see "Per-role engine switch" in that reference).
 
 ## How work flows
 

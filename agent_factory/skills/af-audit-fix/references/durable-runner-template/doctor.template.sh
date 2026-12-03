@@ -13,8 +13,12 @@ stamp() { date +%Y-%m-%dT%H:%M:%S%z; }
 exec 9>>"$SH/doctor.lock"
 if ! flock -n 9; then echo "$(stamp) $RUN_ID SKIPPED: another doctor holds shared/doctor.lock" >>"$RLOG"; exit 0; fi
 
+# Engine switch (engine.py + shared/engine.json): the doctor role runs on Claude unless engine.json says codex. Claude path = the unchanged launch.
+DENG=$(python3 "$A/bin/engine.py" resolve doctor 2>/dev/null || echo claude)
+case "$DENG" in codex) ;; *) DENG=claude;; esac
+python3 "$A/bin/engine.py" reconcile >/dev/null 2>&1 || true
 lim=$(python3 -c 'import json,time;print(int(json.load(open("'"$SH"'/claude-limit.json")).get("until",0)-time.time()))' 2>/dev/null || echo 0)
-if [ "${lim:-0}" -gt 0 ]; then echo "$(stamp) $RUN_ID SKIPPED: Claude usage-limit backoff $((lim / 60)) more min" >>"$RLOG"; exit 0; fi
+if [ "$DENG" = claude ] && [ "${lim:-0}" -gt 0 ]; then echo "$(stamp) $RUN_ID SKIPPED: Claude usage-limit backoff $((lim / 60)) more min" >>"$RLOG"; exit 0; fi
 
 mkdir -p "$RD"; touch "$DLOG"
 TRIG=""
@@ -46,7 +50,7 @@ case "$MODEL" in sonnet|opus) ;; *) MODEL=sonnet;; esac
 
 {
   echo "# Header (written by doctor.sh)"
-  echo "A=$A | run id: $RUN_ID | now: $(stamp) | you are running as model: $MODEL (reason: $WHY)"
+  echo "A=$A | run id: $RUN_ID | now: $(stamp) | you are running as model: $MODEL (reason: $WHY) | engine: $DENG (set per role in shared/engine.json)"
   [ -n "$TRIG" ] && echo "STARTED BY A WIRE (treat as stalled until proved otherwise): $TRIG"
   echo "Last doctor.log entries:"; tail -n 16 "$DLOG" | cut -c1-300
   echo
@@ -59,7 +63,9 @@ export HOME=${HOME:?} PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 export CLAUDE_CONFIG_DIR=$A/claude-auth DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 cd "$A"
-timeout --kill-after=60 1440 $HOME/.local/bin/claude -p --model "$MODEL" --output-format stream-json --verbose \
+WRAP=()
+[ "$DENG" = codex ] && WRAP=(python3 "$A/bin/engine.py" run --role doctor --engine codex --)
+timeout --kill-after=60 1440 "${WRAP[@]}" $HOME/.local/bin/claude -p --model "$MODEL" --output-format stream-json --verbose \
   --dangerously-skip-permissions --no-session-persistence --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
   --disable-slash-commands --tools Bash,Read,Write,Edit,Glob,Grep \
   <"$RD/prompt.md" >"$RD/events.jsonl" 2>"$RD/stderr.log"

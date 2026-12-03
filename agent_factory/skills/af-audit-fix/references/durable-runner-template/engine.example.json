@@ -1,0 +1,20 @@
+{
+ "_why": "Per-role engine for every model turn (engine.py). claude|codex. Move the bulk, high-volume writer turns to the cheaper/idle engine; keep small, independent or proven roles (reviewer, browser checker, doctor) where their tooling is proven. A role missing here, or a missing/unreadable file, means claude. Repeated Codex quota failures flip a role back to claude here automatically and wake the doctor.",
+ "roles": {
+  "campaign-area": "codex",
+  "campaign-cleanup": "codex",
+  "campaign-gate": "codex",
+  "audit-writer": "codex",
+  "audit-hands-on": "codex",
+  "audit-reviewer": "claude",
+  "audit-checker": "claude",
+  "doctor": "claude"
+ },
+ "codex": {
+  "sonnet": {"model": "gpt-6.1-sol", "effort": "medium"},
+  "opus": {"model": "gpt-6.1-sol", "effort": "high"},
+  "haiku": {"model": "gpt-6.1-terra", "effort": "low"}
+ },
+ "fallback": {"claude_model": "sonnet"},
+ "quota": {"threshold": 3, "window_s": 1800}
+}

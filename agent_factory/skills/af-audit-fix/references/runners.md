@@ -58,3 +58,55 @@ Claude's official [programmatic execution documentation](https://code.claude.com
 describes print mode, structured output and permission handling; its
 [skills documentation](https://code.claude.com/docs/en/skills) describes personal
 and plugin command discovery. Recheck installed CLI help when upgrading either CLI.
+
+## Per-role engine switch for durable runners (Claude or Codex, one file)
+
+A long unattended runner launches many kinds of model turn (campaign area/cleanup/gate
+turns, audit repair writers and hands-on turns, the gate reviewer, the browser checker,
+the doctor). When one engine's credits run low, move only the turns that make sense.
+[`durable-runner-template/engine.py`](durable-runner-template/engine.py) is the one seam,
+and `shared/engine.json` ([example](durable-runner-template/engine.example.json)) names
+the engine per role. Missing or unreadable file means Claude everywhere.
+
+- **Claude path is unchanged.** A launcher keeps building its `claude -p ...` command; for a
+  Codex role it only puts `engine.py run --role R --engine codex --` in front of it (`engine.wrap`).
+  The wrapper reads the prompt on stdin and prints Claude-compatible `stream-json` (a `system`
+  event first, a final `result` event with `is_error`, `result`, `num_turns`, `total_cost_usd`)
+  or `json` (one object), so every existing parser, `done.json` writer and usage-limit detector
+  keeps working. The turn still writes its own `result.json`.
+- **Equivalent permissions.** `codex exec --ignore-user-config -s workspace-write -c
+  sandbox_workspace_write.network_access=true -c approval_policy="never" --ephemeral --json -C <cwd>`,
+  plus `--add-dir` for the turn's own directories, tool caches and EVERY `.git` directory
+  (workspace-write otherwise makes `.git` read-only and nothing can commit; a worktree's `.git`
+  *file* must not be passed, it breaks the sandbox). A `--tools ""` turn (reviewer) runs
+  `-s read-only`. The launcher's systemd unit keeps its `MemoryMax`/`RuntimeMaxSec`; the wrapper
+  forwards SIGTERM to Codex.
+- **File-claim hooks.** A Claude `--settings` PreToolUse hook becomes a Codex PreToolUse hook on
+  `apply_patch` (`-c hooks.PreToolUse=[...]`, `--enable hooks --dangerously-bypass-hook-trust`,
+  exit 2 + stderr blocks). The hook script reads `tool_input.command` (the patch text) and claims
+  every `*** Add/Update/Delete File:` and `*** Move to:` path. Shell-written edits bypass it on
+  both engines.
+- **Sandboxed launchers** (`ProtectHome=tmpfs`) call `engine.sandbox_binds(roles)` and add the
+  result: the wrapper directory and the Codex npm package read-only, the Codex login directory and
+  the engine log directory read-write (a snapshot of `engine.json` is left there because `shared/`
+  is not mounted). Auth is read and refreshed in place by Codex; never copy or print it.
+- **Escalation.** Claude tier -> Codex model + effort in `engine.json` (`sonnet` medium, `opus`
+  the same model at `high`, `haiku` low). Probe which models the login can use before naming one:
+  a model listed in Codex's cache can still be refused for the account.
+- **Fallback, logged.** A Codex turn that fails for an engine reason (auth, quota, model refused,
+  crash before any work, or a quota/auth error mid-turn) is retried ONCE on Claude Sonnet with the
+  same prompt (plus a note to read `git status` first if work had started) and logged to
+  `shared/engine/events.jsonl`. An ordinary failure after real work is NOT retried. Three quota
+  fallbacks for a role inside the window switch that role back to `claude` in `engine.json` (atomic)
+  and leave `shared/doctor-trigger.json`; `engine.py reconcile` (wrapper, campaign tick, doctor start)
+  does it from the host. This is the only place a runner falls back across providers, and it says so
+  in the transcript (`engine_fallback` event); the one-shot `scripts/run-agent.mjs` adapter above
+  still never falls back.
+- **A Claude usage cap holds only Claude roles.** The shared backoff file must not stall roles that
+  run on Codex (`limit_wait(role)`, the campaign start hold).
+- **What to keep on Claude.** The independent reviewer (a second model checks the writer; its volume
+  is small), the browser checker until its evidence contract is proven on Codex, and the doctor
+  (small, cheap, proven) unless the Claude cap makes it impractical.
+- **Prove it** with [`test_engine.py`](durable-runner-template/test_engine.py) (fake Codex and Claude:
+  success, quota/auth/crash fallback, late failure not retried, repeated-quota switch-back,
+  Claude passthrough, hook payload) and one real Codex turn collected by the runner.
