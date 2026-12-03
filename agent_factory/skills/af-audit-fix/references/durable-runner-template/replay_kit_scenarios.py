@@ -855,7 +855,7 @@ def sc_campaign_cleanup_phase(e):
     ranked = [("web/src/jobs/Huge.tsx", 90), ("web/src/ui/Big.tsx", 80), ("web/src/a.tsx", 70), ("web/src/b.tsx", 60), ("web/src/c.tsx", 50)]
     got = k.next_chunk_targets(ranked, forb, skip={"web/src/a.tsx"}, max_items=2)
     check(got == ["web/src/b.tsx", "web/src/c.tsx"], f"targets must skip held, skipped and covered paths, worst first: {got}")
-    check(k.cleanup_pass(2, 3) == (1, True, "") and not k.cleanup_pass(3, 3)[1] and k.cleanup_pass(3, 3, others_landed=True)[:2] == (2, True)
+    check(k.cleanup_pass(2, 3) == (1, True, "") and k.cleanup_pass(3, 3)[:2] == (2, True) and k.cleanup_pass(3, 3, others_landed=True)[:2] == (2, True)
           and "budget" in k.cleanup_pass(6, 3, others_landed=True)[2], "pass gating")
     landed = lambda n, p, g: {"n": n, "pass": p, "outcome": "landed", "gain": g}
     check(k.cleanup_close_reason([], False, 3) is None, "a fresh item closed")
@@ -891,6 +891,26 @@ def sc_campaign_handoff_chain(e):
         check(not all(ok for _, ok in k.resume_checks({**f, key: bad})), f"resume verified with {key}={bad}")
 
 
+def sc_campaign_ready_lands_compare_progress(e):
+    """Row 133: ready items land first; a red base never blocks a candidate; a systemic revert is requeued; progress is landings, not turns."""
+    k = e.mod("campaign_core")
+    check(k.order_ready_first(["a", "b", "c"], [], lambda x: False, lambda x: x == "c")[0] == "c", "a ready item did not go first")
+    check(k.after_landing("per-game actions remain", 0) == ("continue", 1) and k.after_landing("", 3) == ("done", 3) and k.after_landing("x", 6)[0] == "done",
+          "landing with leftovers did not continue / the budget did not end")
+    base = {"a": "passed", "b": "failed", "K1": "failed"}
+    cand = {"a": "failed", "b": "failed", "K1": "failed", "c": "failed"}
+    check(k.differing_tests(base, cand, ["K1"]) == ["a", "c"] and k.differing_tests(base, base) == [], "a red base produced a difference")
+    check(k.rerun_verdict("passed", "passed") == "flaky" and k.rerun_verdict("failed", "passed") == "real"
+          and k.rerun_verdict("failed", "failed") == "base-red" and k.rerun_verdict(None, None) == "pending", "rerun verdicts")
+    check(k.revert_outcome("both unchanged-base billing sentinels failed twice") == "requeued" and k.revert_outcome("complexity stayed 22") == "reverted"
+          and k.revert_outcome("systemd user scope bus", requeues=2) == "reverted", "systemic reverts")
+    f1 = k.progress_fingerprint(["s1"], {"clones": 210}, {"x": "running", "y": "pending", "z": "ready"})
+    check(f1 == k.progress_fingerprint(["s1"], {"clones": 210}, {"x": "pending", "y": "running", "z": "ready"}), "turn activity changed the progress fingerprint")
+    check(f1 != k.progress_fingerprint(["s2"], {"clones": 210}, {"z": "ready"}), "a landing did not change the fingerprint")
+    fp, since, stuck = k.stuck_for(f1, None, 0, 100)
+    check(stuck is None and k.stuck_for(f1, fp, since, 100 + 7300)[2] and k.stuck_for(f1, fp, since, 100 + 60)[2] is None, "stuck_for")
+
+
 SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_proof_and_flake, sc_gate_static_rules,
              sc_gate_spelling_stored_literal_allowed, sc_gate_spelling_ui_copy_rejected_with_help, sc_gate_spelling_new_identifier_rejected,
              sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
@@ -899,4 +919,4 @@ SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_
              sc_recheck_memory_sustained_and_triage, sc_lane_stack_hooks, sc_sweep_sees_current_scenario_and_fixtures, sc_fixture_kit_contract,
              sc_watchdog_one_pass_wires, sc_memguard_never_kills_a_main_process, sc_overseer_report_is_verified,
              sc_install_units_and_deploy_kit, sc_lane_reservations, sc_campaign_driver_core,
-             sc_campaign_throughput, sc_campaign_cleanup_phase, sc_campaign_handoff_chain]
+             sc_campaign_throughput, sc_campaign_cleanup_phase, sc_campaign_handoff_chain, sc_campaign_ready_lands_compare_progress]

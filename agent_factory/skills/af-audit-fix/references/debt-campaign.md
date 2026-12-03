@@ -84,9 +84,9 @@ the same escalation rules, and make the final gate depend on them (phase order: 
   ratchet files (baselines, the debt lint config) never block and are regenerated on merge. One branch per chunk; an
   `overlap-check` command the turn runs before landing.
 - A chunk lands (fast-forward, no land order) only after typecheck, the related unit tests, the debt check with a TIGHTENED
-  baseline and the e2e areas covering the touched routes (base vs branch) pass. A differing gate gets one quick fix, then the chunk
-  is reverted and its targets are skipped for good. Each chunk reports before/after numbers into a ledger and the owner report.
-- Pass 1 runs beside the other items on what they leave free; pass 2 only once they have all landed (`cleanup_pass`). At most two
+  baseline and the e2e areas covering the touched routes pass, COMPARED TO THE BASE TEST BY TEST (see "Throughput II"). A NEW failure gets one quick fix, then the chunk
+  is reverted and its targets are skipped; a revert whose cause is systemic (red base, broken launcher or lane) is requeued instead. Each chunk reports before/after numbers into a ledger and the owner report.
+- Pass 1 runs beside the other items on what they leave free; pass 2 follows pass 1 at once (`cleanup_pass`; `forbidden_paths` still keeps it off unlanded items' files). At most two
   cleanup turns at once inside the memory cap, with one guaranteed slot (`order_with_share`) so cleanup does not starve.
 - Targets are ASPIRATIONS (`ratchet_targets`: clones -50%, oversized files -40%, long functions -40%, complexity -30%, escapes 0).
   An idle item CLOSES with its reason (`cleanup_close_reason`: target, 2 passes, two final-pass chunks with small gain or
@@ -174,3 +174,31 @@ and never deadlock. Each link is code, not a prompt:
   as alternates, sparse worktrees), every systemctl / systemd-run / lane helper call recorded instead of run; step through
   "all items done" -> final gate -> merge (simulated commit) -> resume (dry run first, then for real in the scratch root) ->
   the pipeline's sweep of the held failures on a sandbox copy of the shared state -> completion -> report.
+
+## Throughput II: ready means land, compare to the base, progress means a landing (row 133, 2026-12-03)
+
+An overnight campaign ran busy for 8 hours and landed nothing: finished areas waited behind a land order for two slow ones,
+every cleanup chunk reverted because the BASE was red, two areas reported "progress" for 5-6 turns each, and the doctor counted
+"turns running" as progress. The rules, all in code (`campaign_core.py`, `gate_compare.py`):
+
+- **Ready means land.** There is no land order. A READY item gets its land turn first (`order_ready_first`, one slot above the memory
+  cap): merge the newest integration branch into it, re-run the gates the merge can affect on the merged result, compare to the
+  base, fast-forward with a compare-and-swap `update-ref` (a concurrent landing fails safely: merge again).
+- **Land the finished slice** (`after_landing`, `land_ultimatum`). Every area prompt says: land what is finished as soon as ITS gates
+  pass; report the rest in `follow_up`; the driver continues the item from the landed tip (bounded, the leftover is then reported,
+  never held). After two turns in a row without a landing the next prompt is an ultimatum: keep the commits whose gates can pass,
+  move the rest to a side branch, land. Two areas with commits conflict only on files both really changed, not on a broad declared prefix.
+- **Compare to the base, test by test** (`gate_compare.py`, `differing_tests`, `rerun_verdict`). A candidate passes a gate when it
+  introduces no NEW failure relative to the unchanged base. A differing test is re-run ONCE on both trees: fails on the candidate and
+  passes on the base = real; passes on the candidate = flaky; fails on both = base-red, appended to the shared known-red list that
+  every gate reads. A red or flaky base is never a reason to revert or to hold a landing; static guards compare the same way.
+- **Systemic reverts are requeued** (`revert_outcome`): a chunk reverted because of a red base, a launcher that cannot reach the
+  user bus (export `DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus`), a lane that never became healthy or a stale guard is not
+  skipped and does not use the item's budget (at most 2 requeues per target); a convention track only opens chunks on directories that
+  still hold violations.
+- **Progress is a landing** (`progress_fingerprint`, `stuck_for`): the stall wire hashes the landed shas, the ratchet metrics and which items
+  reached or left done/parked/ready. Turns running, turn counts, transcripts and hand-off edits are activity, not progress; 2 hours
+  without a change is STUCK even while turns run, and the trigger text says to look for ready-but-unlanded items, red-base gates,
+  overlap waits and oversized scope. (Doctor templates should define progress the same way.)
+- Owner guidance on centralization is applied so it cannot stall landing: write the missing tests first but only inside the slice, land the
+  tests and the centralization that is finished, list the rest.

@@ -45,7 +45,20 @@ repo-wide ratchet baselines -- complexity, oversized files/functions, clone fami
                                            that depends on it can still run and the report says why a target was missed
   order_with_share(ready, running, is_cleanup)
                                            one guaranteed slot for cleanup beside the other items (else it starves until they thin out)
-Stdlib only; no project names, hosts or paths.Hand-off chain (row 132; a parked area held the final gate forever, a parked hand-off item stopped the chain, and a resume that
+Throughput II (row 133; an unattended campaign ran busy all night and landed nothing: ready items queued behind a land order, every
+chunk reverted because the BASE was red, items reported "progress" for 6 turns, and the doctor counted running turns as progress):
+  order_ready_first(ready, is_ready)       a READY item's land turn goes first; there is no land order
+  land_ultimatum(streak, after=2)          after N turns in a row without a landing the next turn lands what is green and defers the rest
+  after_landing(follow_up, done, max)      ('continue', n) when a landing reports leftovers (the item continues from the landed tip)
+                                           else ('done', n); a spent budget reports the leftover, it never holds the landing
+  differing_tests(base, cand, known)       tests failing on the candidate that the BASE (and the known-red list) does not fail
+  rerun_verdict(...)                       real | flaky | base-red | pending after ONE rerun on both trees (gate_compare.py is the CLI)
+  revert_outcome(text, requeues, max)      'requeued' for a systemic cause (red base, launcher, lane) -- targets not skipped, no budget used
+  progress_fingerprint(shas, metrics, states)  PROGRESS = landed shas, metrics, item reaching/leaving done/parked/ready; running turns are not
+  stuck_for(fp, last_fp, since, now, limit)    (fingerprint, since, stuck): STUCK when nothing landed and no metric/state moved for `limit` s
+Stdlib only; no project names, hosts or paths.
+
+Hand-off chain (row 132; a parked area held the final gate forever, a parked hand-off item stopped the chain, and a resume that
 moved two files never proved the pipeline ran on the merged tip):
   dep_settled(status, kind)                done, or a parked area/cleanup item (the final gate reports it and goes on)
   rearm_due(parked_at, rearms)             a parked hand-off item re-arms on the strong model after 30 min / 1 h / 2 h / 4 h
@@ -335,7 +348,7 @@ def cleanup_pass(used: int, per_pass: int, passes: int = CLEANUP_PASSES, others_
     if used < per_pass:
         return 1, True, ""
     if used < per_pass * passes:
-        return (2, True, "") if others_landed else (2, False, f"pass 1 done ({used} chunks); pass 2 waits until every other item has landed")
+        return 2, True, ""   # row 133: pass 2 never waits for the other items (cleanup sat idle 8 h); forbidden_paths keeps it off unlanded items' files
     return passes, False, f"budget used ({used} chunks over {passes} passes)"
 
 
@@ -413,3 +426,71 @@ def resume_checks(f: dict) -> list:
             ("held failures wait for a sweep on the new tip", all(t == f.get("landing_tip") for t in f.get("held_tips") or [])),
             ("the final pass sweeps the new tip", f.get("final_phase") == "done" or (f.get("final_tip") == f.get("landing_tip") and f.get("final_phase") in ("sweep", "fix"))),
             ("a recheck worker runs the sweep", f.get("final_phase") != "sweep" or bool(f.get("recheck_running")))]
+
+
+# ---- throughput II (row 133): ready means land, compare to the base, progress means a landing ---------------------------------------
+def order_with_share_ready_first(ready: list, running: list, is_cleanup, is_ready) -> list:
+    """Ready items (a land turn: merge the newest main, re-gate the merged result, fast-forward) before everything else, then the cleanup share."""
+    first = [x for x in ready if is_ready(x)]
+    return first + order_with_share([x for x in ready if not is_ready(x)], running, is_cleanup)
+
+
+order_ready_first = order_with_share_ready_first
+
+
+def land_ultimatum(streak: int, after: int = 2) -> bool:
+    return streak >= after
+
+
+def after_landing(follow_up, followups_used: int, max_followups: int = 6):
+    text = " ".join(map(str, follow_up)) if isinstance(follow_up, list) else str(follow_up or "")
+    text = text.strip()
+    if text and text.lower() not in ("none", "n/a", "-") and followups_used < max_followups:
+        return "continue", followups_used + 1
+    return "done", followups_used
+
+
+BAD_TEST = {"failed", "timedout", "interrupted", "unexpected", "error"}
+
+
+def differing_tests(base: dict, cand: dict, known: list | tuple = ()) -> list:
+    """test id -> status maps. A candidate passes a gate when it introduces no NEW failure; a red or flaky base is never the candidate's fault."""
+    return sorted(t for t, s in cand.items() if s in BAD_TEST and base.get(t) not in BAD_TEST and not any(k and k in t for k in known))
+
+
+def rerun_verdict(cand_rerun_status, base_rerun_status):
+    """After ONE rerun of a differing test on both trees: 'real' (fails on the candidate, passes on the base), 'flaky' (passes on the candidate),
+    'base-red' (fails on both: record it as known-red), 'pending' (a rerun is missing)."""
+    if cand_rerun_status is None:
+        return "pending"
+    if cand_rerun_status not in BAD_TEST:
+        return "flaky"
+    if base_rerun_status is None:
+        return "pending"
+    return "base-red" if base_rerun_status in BAD_TEST else "real"
+
+
+SYSTEMIC_REVERT = re.compile(
+    r"(pinned|unchanged|executed|identical on|reproduce[sd]? on|persist\w* on|fails? (identically )?on)[^.;]{0,40}\bbase\b|base-proven|base[- ]red"
+    r"|already fails[^.;]{0,40}base|systemd|user scope bus|did not become healthy|dead-code (gate|guard)|jscpd|ENOENT|fixture preflight|lane \d+ readiness", re.I)
+
+
+def revert_outcome(text: str, requeues: int = 0, max_requeues: int = 2) -> str:
+    return "requeued" if SYSTEMIC_REVERT.search(text or "") and requeues < max_requeues else "reverted"
+
+
+def progress_fingerprint(landed_shas, metrics, states) -> str:
+    """landed_shas: tips of the integration branches; metrics: any JSON-able ratchet numbers; states: {item: status}. Only done/parked/ready
+    count as states -- pending/running flips every turn and is activity, not progress."""
+    import hashlib
+    keep = {k: v for k, v in sorted((states or {}).items()) if v in ("done", "parked", "ready", "held")}
+    blob = json.dumps([sorted(landed_shas or []), metrics, keep], sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def stuck_for(fp: str, last_fp, since: float, now: float, limit: float = 7200):
+    """-> (fingerprint, since, stuck_seconds_or_None)."""
+    if fp != last_fp:
+        return fp, now, None
+    idle = now - since
+    return fp, since, (idle if idle > limit else None)
