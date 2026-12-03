@@ -62,8 +62,9 @@ if [ "$AHEAD" -gt 0 ]; then
     exit 0
   fi
   log "replay test passed on the rebased tip ($AHEAD commit(s) ahead of $REMOTE)"
+  SUBJECT=$(git log --format=%s "$REMOTE..HEAD" | head -1)
   if [ "${PRAXIS_SYNC_DRY:-0}" = 1 ]; then log "DRY: would push $(git rev-parse --short HEAD) to $REMOTE"
-  elif out=$(git push origin "HEAD:refs/heads/$RB" 2>&1); then log "PUSHED $(git rev-parse --short HEAD) to origin/$RB (fast-forward, $AHEAD commit(s)): $(git log --format=%s "$REMOTE..HEAD" 2>/dev/null | head -1)"
+  elif out=$(git push origin "HEAD:refs/heads/$RB" 2>&1); then log "PUSHED $(git rev-parse --short HEAD) to origin/$RB (fast-forward, $AHEAD commit(s)): ${SUBJECT:0:120}"
   else
     log "push FAILED (a race or a rejected non-fast-forward; never forced): ${out:0:300}"
     trigger "praxis-sync: push of $BR to origin/$RB was rejected: ${out:0:400}. Rebase onto the new origin/$RB and let the next sync push."
