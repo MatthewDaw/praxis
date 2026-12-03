@@ -67,6 +67,34 @@ A campaign that is correct but idle is the commonest failure. Check these before
   whole multi-MB analysis documents; the database restart turned every request into a 500 for seconds). Record the
   query as a product defect; the bigger container only stops it from poisoning unrelated tests.
 
+## General cleanup phase with ratchet targets (row 131)
+
+Named consolidation areas leave the repo-wide ratchets untouched. Add four cleanup items to the same driver, default model with
+the same escalation rules, and make the final gate depend on them (phase order: areas -> cleanup -> final gate):
+
+| Item | Work | Measured by |
+|---|---|---|
+| dead code | unused files, exports, routes, components, dependencies, stale flags, proven by a tool (knip for TS) + typecheck + tests. The af-clean approach ported into the prompt (headless turns cannot load skills): located findings, tri-state reachability ("cannot tell" never deletes), scars (code a fix commit added) kept, one commit per risk tier, and a separate BLIND verification turn that sees only the diff before anything lands. A first tooling chunk adds the tool, its config and a dead-code baseline ratchet | the tool's finding count |
+| clones | collapse the largest clone families into shared code in the nearest common owner; divergent copies are listed, not merged | clone count of the duplication baseline |
+| structure | split oversized files and functions worst first (the longest functions and biggest files in hotspot directories first), grab-bag directories by feature; public entry modules keep their exports | size/complexity suppression counts |
+| conventions | one pattern each for data fetching, error display, form sections and route handlers (permission decided on the server, after the authorization area lands), no unjustified type escapes; each pattern gets a lint rule with bulk suppressions | unjustified escape hatches (a same-line justification comment counts as justified) |
+
+- Chunks of 1-3 hours, targets chosen by the DRIVER (`next_chunk_targets` over `forbidden_paths`): nothing an unlanded item's
+  branch changes or declares, nothing another open chunk holds, nothing out of scope (database schema, migrations). Shared
+  ratchet files (baselines, the debt lint config) never block and are regenerated on merge. One branch per chunk; an
+  `overlap-check` command the turn runs before landing.
+- A chunk lands (fast-forward, no land order) only after typecheck, the related unit tests, the debt check with a TIGHTENED
+  baseline and the e2e areas covering the touched routes (base vs branch) pass. A differing gate gets one quick fix, then the chunk
+  is reverted and its targets are skipped for good. Each chunk reports before/after numbers into a ledger and the owner report.
+- Pass 1 runs beside the other items on what they leave free; pass 2 only once they have all landed (`cleanup_pass`). At most two
+  cleanup turns at once inside the memory cap, with one guaranteed slot (`order_with_share`) so cleanup does not starve.
+- Targets are ASPIRATIONS (`ratchet_targets`: clones -50%, oversized files -40%, long functions -40%, complexity -30%, escapes 0).
+  An idle item CLOSES with its reason (`cleanup_close_reason`: target, 2 passes, two final-pass chunks with small gain or
+  reverted, no candidate, time window), never parks -- the final gate depends on it, and the report states every missed target and why.
+- The owner's rules go verbatim into every cleanup prompt: safety beats size; lowest risk first (proven dead code, exact clones,
+  pure splits); skip what the tests cannot prove and list it; never remove anything referenced only dynamically (string route
+  names, config keys, migrations, columns, public API fields, env vars) unless proven unused at runtime; behavior-preserving only.
+
 ## Model policy for the audit pipeline it resumes
 
 Writers default to Sonnet; the strong model only for hands-on turns and convergence cases that already failed (a

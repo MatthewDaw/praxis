@@ -838,6 +838,40 @@ def sc_campaign_throughput(e):
     check(not list(root.rglob("*.dedupe-tmp")), "temp link left behind")
 
 
+def sc_campaign_cleanup_phase(e):
+    """Row 131: the general cleanup phase. Targets come from the campaign-start numbers; the driver picks chunk targets worst-first
+    outside every unlanded item, other chunks and out-of-scope trees (shared baseline files never block); pass 2 waits for the other
+    items; an idle item closes (never parks) at its target, budget, small/risky gains or no candidate; cleanup gets one slot beside the
+    other items."""
+    k = e.mod("campaign_core")
+    t = k.ratchet_targets({"clones": 213, "files_over_limit": 160, "functions_over_limit": 781, "complexity": 921, "type_escapes": 38})
+    check(t == {"clones": 106, "files_over_limit": 96, "functions_over_limit": 468, "complexity": 644, "type_escapes": 0}, f"targets: {t}")
+    rows = {r["metric"]: r for r in k.ratchet_progress({"clones": 213}, {"clones": 100}, {"clones": 106})}
+    check(rows["clones"]["reached"] and rows["clones"]["change_pct"] == -53, f"progress row: {rows}")
+    forb = k.forbidden_paths({"area jobs": ["web/src/jobs/", "debt/baseline.json"], "chunk 3": ["web/src/ui/Big.tsx"]},
+                             out_of_scope=["api/migrations"], shared={"debt/baseline.json"})
+    check(k.blocked_by("web/src/jobs/List.tsx", forb) == "area jobs" and k.blocked_by("debt/baseline.json", forb) is None
+          and k.blocked_by("api/migrations/001.sql", forb) == "out of scope" and k.blocked_by("web/src/", forb), "forbidden paths")
+    ranked = [("web/src/jobs/Huge.tsx", 90), ("web/src/ui/Big.tsx", 80), ("web/src/a.tsx", 70), ("web/src/b.tsx", 60), ("web/src/c.tsx", 50)]
+    got = k.next_chunk_targets(ranked, forb, skip={"web/src/a.tsx"}, max_items=2)
+    check(got == ["web/src/b.tsx", "web/src/c.tsx"], f"targets must skip held, skipped and covered paths, worst first: {got}")
+    check(k.cleanup_pass(2, 3) == (1, True, "") and not k.cleanup_pass(3, 3)[1] and k.cleanup_pass(3, 3, others_landed=True)[:2] == (2, True)
+          and "budget" in k.cleanup_pass(6, 3, others_landed=True)[2], "pass gating")
+    landed = lambda n, p, g: {"n": n, "pass": p, "outcome": "landed", "gain": g}
+    check(k.cleanup_close_reason([], False, 3) is None, "a fresh item closed")
+    check(k.cleanup_close_reason([landed(1, 1, 9)], True, 3) == "ratchet target reached", "target")
+    check("budget" in k.cleanup_close_reason([landed(i, 1 + (i > 3), 9) for i in range(1, 7)], False, 3, others_landed=True), "budget")
+    small = [landed(1, 1, 9), landed(2, 1, 9), landed(3, 1, 9), landed(4, 2, 1), {"n": 5, "pass": 2, "outcome": "reverted"}]
+    check("small or risky" in k.cleanup_close_reason(small, False, 3, others_landed=True), "small/risky gains did not close")
+    check(k.cleanup_close_reason([landed(1, 1, 9)], False, 3, no_candidate="nothing free") is None, "closed for no candidate before the others landed")
+    check("no candidate" in k.cleanup_close_reason([landed(1, 1, 9)], False, 3, others_landed=True, no_candidate="nothing free"), "no candidate")
+    check(k.cleanup_close_reason([landed(1, 1, 9)], False, 3, window_spent=True).startswith("time window"), "window")
+    cl = lambda x: x.startswith("cleanup")
+    check(k.order_with_share(["area-a", "cleanup-x", "area-b"], ["area-z"], cl) == ["cleanup-x", "area-a", "area-b"], "no share beside a running item")
+    check(k.order_with_share(["area-a", "cleanup-x"], [], cl) == ["area-a", "cleanup-x"], "nothing runs: the critical path first")
+    check(k.order_with_share(["area-a", "cleanup-x"], ["cleanup-y"], cl) == ["area-a", "cleanup-x"], "a second cleanup slot jumped the queue")
+
+
 SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_proof_and_flake, sc_gate_static_rules,
              sc_gate_spelling_stored_literal_allowed, sc_gate_spelling_ui_copy_rejected_with_help, sc_gate_spelling_new_identifier_rejected,
              sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
@@ -846,4 +880,4 @@ SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_
              sc_recheck_memory_sustained_and_triage, sc_lane_stack_hooks, sc_sweep_sees_current_scenario_and_fixtures, sc_fixture_kit_contract,
              sc_watchdog_one_pass_wires, sc_memguard_never_kills_a_main_process, sc_overseer_report_is_verified,
              sc_install_units_and_deploy_kit, sc_lane_reservations, sc_campaign_driver_core,
-             sc_campaign_throughput]
+             sc_campaign_throughput, sc_campaign_cleanup_phase]

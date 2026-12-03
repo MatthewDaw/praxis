@@ -25,6 +25,26 @@ item->lane map, and on a fixed concurrency of 2 while memory sat at 10 GB):
   disk_hold(free_gb)                       None | 'hold' | 'floor' with DISK_HOLD_GB / DISK_FLOOR_GB (hold well above the floor,
                                            the floor well above where the host dies; never a hold that stalls a healthy host)
   media_dedupe.py (separate script)        hardlink byte-identical, never-written-in-place media objects across lane stacks
+General cleanup phase with ratchet targets (row 131; a campaign that only consolidated named hotspots did nothing about the
+repo-wide ratchet baselines -- complexity, oversized files/functions, clone families, dead code, type escapes):
+  ratchet_targets(baseline, cuts)          aspirational targets from the campaign-start numbers (e.g. clones -50%, files over the
+                                           size limit -40%, long functions -40%, complexity -30%, escapes to 0)
+  ratchet_progress(baseline, now, targets) per metric: start, target, now, change, reached -- the owner report's cleanup table
+  forbidden_paths(holders, out_of_scope)   [(prefix, holder)] a chunk must not touch: every unlanded work item's declared scope
+                                           plus its branch's own files, other open/proposed chunks, out-of-scope trees (schema,
+                                           migrations); shared ratchet/baseline files never count (they are regenerated on merge)
+  blocked_by(path, forbidden)              the holder of a path, or None
+  next_chunk_targets(ranked, forbidden, covered, skip, max_items, max_weight)
+                                           the driver (never the turn) picks each chunk's targets, worst-ranked first, so no two
+                                           chunks and no unlanded item share a path
+  cleanup_pass(used, per_pass, passes, others_landed)
+                                           (pass, may_open, why): pass 1 beside the other items on what they leave free, pass 2 only
+                                           once they have all landed (the whole tree is free), then the budget is spent
+  cleanup_close_reason(...)                why an idle cleanup item closes (target reached | budget | gains small or risky |
+                                           no candidate | window spent) -- it CLOSES with the reason, never parks, so the final gate
+                                           that depends on it can still run and the report says why a target was missed
+  order_with_share(ready, running, is_cleanup)
+                                           one guaranteed slot for cleanup beside the other items (else it starves until they thin out)
 Stdlib only; no project names, hosts or paths."""
 from __future__ import annotations
 
@@ -256,3 +276,83 @@ def disk_hold(free_gb, hold_gb=DISK_HOLD_GB, floor_gb=DISK_FLOOR_GB):
         return "floor"
     return "hold" if free_gb < hold_gb else None
 
+
+# ---- general cleanup phase with ratchet targets (row 131) ---------------------------------------------------------------------------
+CLEANUP_PASSES, CLEANUP_SMALL_GAIN = 2, 3
+DEFAULT_CUTS = {"clones": 0.50, "files_over_limit": 0.40, "functions_over_limit": 0.40, "complexity": 0.30, "type_escapes": 1.0, "dead_code": 1.0}
+
+
+def ratchet_targets(baseline: dict, cuts: dict = None) -> dict:
+    """Aspirational targets: baseline * (1 - cut), floored. Owner rule: aspirations, not requirements -- safety beats size."""
+    cuts = DEFAULT_CUTS if cuts is None else cuts
+    return {k: int(baseline[k] * (1 - c)) for k, c in cuts.items() if isinstance(baseline.get(k), (int, float))}
+
+
+def ratchet_progress(baseline: dict, now: dict, targets: dict) -> list:
+    rows = []
+    for k, tgt in targets.items():
+        b, n = baseline.get(k), now.get(k)
+        chg = round((n - b) / b * 100) if isinstance(b, (int, float)) and isinstance(n, (int, float)) and b else None
+        rows.append({"metric": k, "start": b, "target": tgt, "now": n, "change_pct": chg, "reached": isinstance(n, (int, float)) and n <= tgt})
+    return rows
+
+
+def blocked_by(path, forbidden):
+    p = str(path)
+    return next((h for q, h in forbidden if p.startswith(q) or q.startswith(p)), None)
+
+
+def forbidden_paths(holders: dict, out_of_scope=(), shared=()):
+    """holders: holder name -> paths (declared scope + its branch's own changed files, or a chunk's targets + changed files).
+    Shared ratchet files (baselines, the debt lint config) are never a reason to wait: they are regenerated on merge."""
+    out = [(p, "out of scope") for p in out_of_scope]
+    for h, paths in holders.items():
+        out += [(p, h) for p in paths if p not in shared]
+    return list(dict.fromkeys(out))
+
+
+def next_chunk_targets(ranked, forbidden, covered=(), skip=(), max_items=3, max_weight=None):
+    """ranked: [(path, weight)] worst first. Free, never covered, never skipped (a reverted chunk's targets are skipped for good)."""
+    picked, w = [], 0
+    for path, weight in ranked:
+        if path in covered or path in skip or path in picked or blocked_by(path, forbidden):
+            continue
+        if picked and (len(picked) >= max_items or (max_weight is not None and w + weight > max_weight)):
+            break
+        picked.append(path)
+        w += weight
+    return picked
+
+
+def cleanup_pass(used: int, per_pass: int, passes: int = CLEANUP_PASSES, others_landed: bool = False):
+    if used < per_pass:
+        return 1, True, ""
+    if used < per_pass * passes:
+        return (2, True, "") if others_landed else (2, False, f"pass 1 done ({used} chunks); pass 2 waits until every other item has landed")
+    return passes, False, f"budget used ({used} chunks over {passes} passes)"
+
+
+def cleanup_close_reason(chunks: list, reached: bool, per_pass: int, passes: int = CLEANUP_PASSES, others_landed: bool = False,
+                         window_spent: bool = False, no_candidate: str = "", small_gain: int = CLEANUP_SMALL_GAIN):
+    """None (keep going) or why an idle cleanup item closes. chunks: [{"pass", "outcome": landed|reverted|abandoned|no-op, "gain"}]."""
+    if chunks and reached:
+        return "ratchet target reached"
+    if window_spent:
+        return "time window spent (so the rest of the campaign still finishes)"
+    _, may, why = cleanup_pass(len(chunks), per_pass, passes, others_landed)
+    if not may and "budget" in why:
+        return why
+    last = [c for c in chunks if c.get("pass") == passes][-2:]
+    if len(last) == 2 and all(c.get("outcome") != "landed" or (c.get("gain") or 0) < small_gain for c in last):
+        return "gains got small or risky (last two final-pass chunks)"
+    if others_landed and no_candidate:
+        return f"no candidate left: {no_candidate}"
+    return None
+
+
+def order_with_share(ready: list, running: list, is_cleanup) -> list:
+    """Once another turn holds a slot and no cleanup turn runs, cleanup items go first (the caller admits ONE of them and lets the
+    rest compete after the other items); otherwise the declared order (the critical-path items first)."""
+    if running and not any(is_cleanup(x) for x in running):
+        return [x for x in ready if is_cleanup(x)] + [x for x in ready if not is_cleanup(x)]
+    return list(ready)
