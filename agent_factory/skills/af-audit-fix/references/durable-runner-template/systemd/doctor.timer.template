@@ -1,0 +1,7 @@
+[Unit]
+Description=Doctor wake, every 30 min
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=30min
+[Install]
+WantedBy=timers.target

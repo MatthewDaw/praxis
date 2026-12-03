@@ -111,3 +111,27 @@ move, ops-notes UNDO line.
 - The pipeline replay-test passes on the staging copy and after install.
 
 Operate: `driver status`; `driver pause <reason>` / `driver resume` (running turns finish); `driver run-item <id> --mode <m>`.
+
+## The doctor: one simple AI fixer (2026-12-02)
+
+A long unattended run gets exactly ONE AI fixer, and its prompt stays short. The hourly "overseer" with a long prompt and
+a catalogue of known stalls was replaced by a doctor with a ~15 line prompt (`durable-runner-template/doctor-prompt.template.md`):
+keep the run moving to completion; check status, logs, failed units, memory, disk; if anything is crashed, stuck or repeating
+the same work or failure, find the ROOT CAUSE and fix it in code or config (staging, tests, backup, atomic install, ops-notes
+UNDO line, lessons line); a hard "never" list (push git, delete data, print secrets, other projects, the audit pause before the
+resume step); append a 3-6 line entry (`verdict=OK|FIXED|STUCK`, found, changed, undo) to `doctor.log`.
+
+- Runner (`doctor.template.sh`): launched exactly like the overseer/turn runner (same binary, auth dir, skip-permissions,
+  empty strict MCP config), unit with `MemoryMax` and `RuntimeMaxSec` ~25 min, a user timer every 30 min
+  (`OnBootSec` + `OnUnitInactiveSec`).
+- Single fixer: `flock` on `shared/doctor.lock`; a second start logs SKIPPED and exits. Every mechanical wire that used to kick
+  the overseer (`watch.py`, the audit `watchdog.py`) now writes `shared/doctor-trigger.json` and starts the doctor unit instead
+  (never while it runs, rate limited). The wires themselves stay: they are model-free and keep working when the AI is down.
+  Disable the old overseer TIMER with an UNDO line and keep its files; the resume step must enable the doctor timer, not the overseer's.
+- Escalation: Sonnet by default. The runner reads `doctor.log` and uses Opus only when the previous entry is `STUCK`, or the
+  two latest non-OK entries describe the same problem (normalised `found:` lines, similarity >= 0.8). A run that ends without
+  writing its entry is recorded as STUCK by the runner, so a crashing doctor escalates too.
+- The header the runner prepends (run id, time, model and why, the wire trigger, the last 16 log lines) is the only
+  context besides the prompt; the doctor re-reads live state itself.
+- Verify: start the unit once by hand, show the appended `doctor.log` entry and the timer's next run; test the escalation on
+  fake logs (FIXED+FIXED same problem -> opus, STUCK -> opus, OK -> sonnet).
