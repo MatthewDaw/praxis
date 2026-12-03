@@ -48,7 +48,8 @@ rounds), `lane-stack.sh`, `fixture_kit.py`, `pipeline_core.py`, `watchdog_wires.
 looping agent session, and never under tmux, nohup or a subagent; that is the slow, fragile path. For a multi-item
 overnight campaign that must finish (for example a technical-debt cleanup) and then resume a paused audit, use the
 campaign driver pattern in `references/debt-campaign.md` (`campaign_core.py`: lessons ledger, failure signatures,
-Sonnet by default with Opus only by escalation, derived phases, hand-off by heartbeat). Every pipeline
+Sonnet by default with Opus only by escalation, derived phases, hand-off by heartbeat; throughput: concurrency by memory,
+lanes as one pool, disk hold 22 / floor 18 GB, `media_dedupe.py`). Every pipeline
 change is installed by `deploy-kit.sh <staging> <root>`: replay-test on the staging copy (every reusable piece runs
 there against a fake project), a verified backup and an ops-notes undo line.
 

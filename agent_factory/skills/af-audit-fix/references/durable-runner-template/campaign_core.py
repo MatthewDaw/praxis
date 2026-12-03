@@ -15,6 +15,16 @@ A site writes a small driver around these pieces (its items, prompts and gates);
   hand_off_held(heartbeat, note, ...)      another worker holds an item while its heartbeat is fresh and its note
                                            does not say STOPPED; a heartbeat older than our takeover is not a return
   classify_turn(turn_dir)                  ok | failed | blocked | infra (never reached the model) | limit
+Throughput (row 128-130; a campaign stalled for an hour on a disk hold set far above the danger line, on a fixed
+item->lane map, and on a fixed concurrency of 2 while memory sat at 10 GB):
+  max_concurrent(mem_mb)                   turns allowed at this MemAvailable (CONCURRENCY tiers: 3 >= 10 GB, 2 >= 6.5 GB, else 1)
+  may_start(mem_mb, running, young, n_new) projected-memory admission: a turn started this tick counts TURN_STACK_MB, a running
+                                           turn younger than YOUNG_TURN_S counts YOUNG_TURN_MB (its stack is still coming up)
+  pick_lane(reserved, holders, ...)        any free reserved lane, one item per lane, the item's last lane first; '' = none free
+                                           (an item whose last result said needs_lane then WAITS instead of running without one)
+  disk_hold(free_gb)                       None | 'hold' | 'floor' with DISK_HOLD_GB / DISK_FLOOR_GB (hold well above the floor,
+                                           the floor well above where the host dies; never a hold that stalls a healthy host)
+  media_dedupe.py (separate script)        hardlink byte-identical, never-written-in-place media objects across lane stacks
 Stdlib only; no project names, hosts or paths."""
 from __future__ import annotations
 
@@ -211,3 +221,38 @@ def classify_turn(turn_dir) -> tuple:
     if '"type":"system"' not in ev.replace(" ", ""):
         return "infra", "turn never reached the model (not charged)"
     return "failed", "turn ended without writing result.json"
+
+
+# ---- throughput: adaptive concurrency, lane pool, disk lines (rows 128-130) ---------------------------------------------------------
+CONCURRENCY = [(10000, 3), (6500, 2), (0, 1)]          # (MemAvailable MB at least, max concurrent turns)
+TURN_STACK_MB, YOUNG_TURN_MB, YOUNG_TURN_S = 3500, 2000, 900
+DISK_HOLD_GB, DISK_FLOOR_GB = 22.0, 18.0              # measure the host drive (WSL: the Windows drive, not df inside WSL)
+
+
+def max_concurrent(mem_mb, tiers=None):
+    return next(n for floor, n in (tiers or CONCURRENCY) if mem_mb >= floor)
+
+
+def may_start(mem_mb, running, young=0, n_new=0, tiers=None):
+    """(allowed, projected_mb): may one more turn start when `running` turns run (`young` of them started < YOUNG_TURN_S ago)
+    and n_new were already admitted this tick? Measured MemAvailable lags a turn's stack, hence the projection."""
+    projected = mem_mb - YOUNG_TURN_MB * young - TURN_STACK_MB * n_new
+    return running + n_new < max_concurrent(projected, tiers), projected
+
+
+def pick_lane(reserved, holders, last=None, preferred=None, blocked=(), taken=()):
+    """A free lane for one item: reserved for the campaign, not held by another running item (holders: lane -> items), not blocked by a
+    conflict wire, not handed out earlier this tick. The item's last lane first (its stack may still serve its tree). '' = none."""
+    order = [str(x) for x in (last, preferred) if x] + sorted(str(x) for x in reserved)
+    for n in dict.fromkeys(order):
+        if n in {str(x) for x in reserved} and n not in holders and n not in blocked and n not in taken:
+            return n
+    return ""
+
+
+def disk_hold(free_gb, hold_gb=DISK_HOLD_GB, floor_gb=DISK_FLOOR_GB):
+    """None (start work) | 'hold' (start nothing new, clean regenerable outputs, dedupe) | 'floor' (also alert the owner)."""
+    if free_gb < floor_gb:
+        return "floor"
+    return "hold" if free_gb < hold_gb else None
+

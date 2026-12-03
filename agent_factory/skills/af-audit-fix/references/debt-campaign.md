@@ -12,7 +12,7 @@ units on the runner host, with linger.
 | Piece | What it does |
 |---|---|
 | `state.json` | One entry per item: status (pending, held, running, ready, done, parked), branch, lane, attempts, turns (model, outcome, signature, cost), model used, failure signatures, escalations, owner (another worker or the campaign), parked reason |
-| driver `tick` (timer, every 5 min, `flock`) | heartbeat; collect finished turns; reconcile from git branches, hand-off notes and running units; enforce memory, disk and lane limits; derive the phase; start at most N turns (default 2) on the next ready items |
+| driver `tick` (timer, every 5 min, `flock`) | heartbeat; collect finished turns; reconcile from git branches, hand-off notes and running units; enforce memory, disk and lane limits; derive the phase; start up to `max_concurrent(MemAvailable)` turns on the next ready items (see Throughput) |
 | turn | a transient `systemd-run --user --unit=<prefix>-turn-<item>-<n> -p MemoryMax=...` running one headless model turn (`--model sonnet` by default) whose prompt ends with a mandatory `result.json` schema: status, shas, gates, failures, new_lessons, product_choices |
 | `watch.py` (own timer; independent of the driver) | wires: heartbeat stale > 15 min (restart the driver), turn crash loop (3 in 60 min -> back off 30 min), no progress for 90 min (start the overseer), disk below the hold line (hold + clean regenerable outputs only), memory below the floor (hold; stop the newest turn below the kill line, refunded), lane conflict (two holders). Every wire has `--dry-run` |
 | owner report | a status block between markers rewritten by the driver at every phase change; a report turn writes the narrative below it |
@@ -42,6 +42,30 @@ of a tick is idempotent and an item that reopens moves the phase back.
    (row 118). The driver's tests render every prompt kind.
 7. Landing order is the approved order; items whose files do not overlap may WORK in parallel, but each lands only
    after its predecessors (status `ready` until then, then a land turn re-merges and re-gates).
+
+## Throughput: go as fast as is safe (rows 128-130)
+
+A campaign that is correct but idle is the commonest failure. Check these before leaving it, and whenever it "holds":
+
+- Concurrency follows memory, not a constant: `max_concurrent(MemAvailable)` (3 at >= 10 GB, 2 at >= 6.5 GB, else 1) and
+  `may_start` counts 3.5 GB for each turn admitted this tick and 2 GB for each running turn younger than 15 min (its lane
+  stack is still coming up), so the third turn starts only when measured memory is still >= 10 GB with two settled turns.
+  Measure a turn + stack on the host (memlog, `systemctl show -p MemoryCurrent`) and set the tiers from that.
+- Lanes are ONE pool. Any free reserved lane goes to any item that needs e2e, one item per lane, the item's last lane first
+  (`pick_lane`). The turn's result carries `needs_lane`; such an item waits for a lane rather than running a code-only turn.
+  The driver stops a lane stack no running turn has held for ~8 min (it holds 1.5-2 GB). Turns use one lane helper
+  (`up N TREE`, `env N`, `down N`, `base-tree SHA`) that points the lane at the tree, waits for memory, sets the provider
+  mock's worktree, RE-PROVISIONS fixtures when the kit fingerprint changed or the readiness check fails (never a
+  `verified` bypass: a consumed fixture means re-provision), and waits for health with the tree's buildId.
+- Disk lines from where the host fails: hold at 22 GB free on the host drive, hard floor 18 GB (`disk_hold`). A hold
+  runs regenerable-output cleanup AND `media_dedupe.py` (identical lane media hardlinked; 45.75 GB on its first run).
+  Worktrees of a monorepo are sparse (cone: the app directory only; ~4.3 GB saved per checkout) and hardlink every
+  `node_modules` (root and each workspace) from ONE canonical `npm ci` of the integration branch, refreshed when its
+  lockfile changes. A lockfile `npm ci` refuses is fixed at the failing entry; never let a newer npm rewrite the whole
+  lock (an 18k-line diff for a one-entry fault).
+- Lane database memory: size it for the heaviest page the e2e opens (a 1 GiB Postgres was OOM-killed by pages reading
+  whole multi-MB analysis documents; the database restart turned every request into a 500 for seconds). Record the
+  query as a product defect; the bigger container only stops it from poisoning unrelated tests.
 
 ## Model policy for the audit pipeline it resumes
 

@@ -804,6 +804,40 @@ def sc_campaign_driver_core(e):
     check(k.classify_turn(td)[0] == "ok", "a progress result is not ok")
 
 
+def sc_campaign_throughput(e):
+    """Rows 128-130: concurrency follows memory with a projection for turns whose stacks are still coming up; lanes are one pool handed
+    out one item per lane (last lane first, '' when none is free); the disk lines hold well before the floor; identical media objects
+    are hardlinked atomically while multipart parts and different content are left alone."""
+    k = e.mod("campaign_core")
+    check([k.max_concurrent(m) for m in (12000, 10000, 9999, 6500, 6499, 0)] == [3, 3, 2, 2, 1, 1], "concurrency tiers")
+    check(k.may_start(12000, 0, 0, 0)[0] and k.may_start(12000, 0, 0, 1)[0] and not k.may_start(12000, 0, 0, 2)[0],
+          "12 GB, nothing running: two starts this tick, the third waits for measured memory")
+    check(not k.may_start(12000, 1, young=1, n_new=1)[0], "a young turn's coming stack is not counted")
+    check(k.may_start(10500, 2)[0] and not k.may_start(9000, 2)[0], "two settled turns: a third only at >= 10 GB")
+    check(k.may_start(3000, 0)[0] and not k.may_start(3000, 1)[0], "below 6.5 GB exactly one turn")
+    res = ["2", "3", "4", "5", "7"]
+    a = k.pick_lane(res, {}, last="5")
+    b = k.pick_lane(res, {"5": ["x"]}, last="5", taken={a})
+    check(a == "5" and b not in ("5", "") , f"lane pool: last lane first, then any free one ({a}, {b})")
+    check(k.pick_lane(res, {n: ["x"] for n in res}) == "", "no free lane gives ''")
+    check(k.pick_lane(["2"], {}, last="9") == "2", "an unreserved last lane was handed out")
+    check(k.disk_hold(30) is None and k.disk_hold(21) == "hold" and k.disk_hold(17) == "floor", "disk lines")
+    m = e.mod("media_dedupe")
+    root = e.tmp / "media"
+    for d in ("l1/o", "l2/o/multipart"):
+        (root / d).mkdir(parents=True, exist_ok=True)
+    blob = bytes(range(256)) * 400
+    for f in ("l1/o/a.mp4", "l2/o/a.mp4", "l2/o/multipart/part"):
+        (root / f).write_bytes(blob)
+    (root / "l2/o/b.mp4").write_bytes(blob[::-1])
+    m.main(["--roots", str(root / "l*" / "o"), "--state-dir", str(root), "--quiet-s", "0"])
+    ino = lambda f: (root / f).stat().st_ino
+    check(ino("l1/o/a.mp4") == ino("l2/o/a.mp4"), "identical objects were not hardlinked")
+    check(ino("l2/o/multipart/part") != ino("l1/o/a.mp4") and ino("l2/o/b.mp4") != ino("l1/o/a.mp4"), "a multipart part or different content was linked")
+    check((root / "l2/o/a.mp4").read_bytes() == blob and (root / "dedupe-ledger.jsonl").read_text().count("\n") == 1, "content or ledger wrong")
+    check(not list(root.rglob("*.dedupe-tmp")), "temp link left behind")
+
+
 SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_proof_and_flake, sc_gate_static_rules,
              sc_gate_spelling_stored_literal_allowed, sc_gate_spelling_ui_copy_rejected_with_help, sc_gate_spelling_new_identifier_rejected,
              sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
@@ -811,4 +845,5 @@ SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_
              sc_recheck_normal_hold_release_and_neighbors, sc_recheck_rounds_runner, sc_recheck_broken_stack_is_infra,
              sc_recheck_memory_sustained_and_triage, sc_lane_stack_hooks, sc_sweep_sees_current_scenario_and_fixtures, sc_fixture_kit_contract,
              sc_watchdog_one_pass_wires, sc_memguard_never_kills_a_main_process, sc_overseer_report_is_verified,
-             sc_install_units_and_deploy_kit, sc_lane_reservations, sc_campaign_driver_core]
+             sc_install_units_and_deploy_kit, sc_lane_reservations, sc_campaign_driver_core,
+             sc_campaign_throughput]
