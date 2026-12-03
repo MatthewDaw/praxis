@@ -264,8 +264,10 @@ def classify_turn(turn_dir) -> tuple:
 
 
 # ---- throughput: adaptive concurrency, lane pool, disk lines (rows 128-130) ---------------------------------------------------------
-CONCURRENCY = [(10000, 3), (6500, 2), (0, 1)]          # (MemAvailable MB at least, max concurrent turns)
-TURN_STACK_MB, YOUNG_TURN_MB, YOUNG_TURN_S = 3500, 2000, 900
+CONCURRENCY = [(12000, 4), (10000, 3), (6500, 2), (0, 1)]   # (MemAvailable MB at least, max concurrent turns); the 4th slot is row 138
+# Row 138 recalibration for production-build lanes: a lane stack is ~1.0 GB (a dev server was 1.5-2 GB), a turn's own process 1.5 GB while a tsc runs
+# (and a tsc slot guard caps those at 2): a started turn is budgeted 2500 MB, a young turn (stack still coming up) 1500 MB.
+TURN_STACK_MB, YOUNG_TURN_MB, YOUNG_TURN_S = 2500, 1500, 900
 DISK_HOLD_GB, DISK_FLOOR_GB = 22.0, 18.0              # measure the host drive (WSL: the Windows drive, not df inside WSL)
 
 
@@ -536,3 +538,72 @@ def followup_chunks(rows: dict, group_of, max_files: int = FU_MAX_FILES, max_lin
 def chunk_after_turn(work_turns: int, landed: bool, budget: int = FU_CHUNK_WORK_TURNS) -> str:
     """A follow-up chunk lands, continues, or is ABANDONED (reported, never held) after `budget` work turns."""
     return "landed" if landed else ("abandoned" if work_turns >= budget else "continue")
+
+
+# ---- row 138 (2026-12-03): efficiency analysis, move-only tier, fail-fast gates, candidate preflight, turn cap, disjoint targets, 4 slots ----------
+AREA_SOFT_CAP_S, AREA_HARD_CAP_S = 2700, 4200   # area / follow-up turns: land what passes by 45 min; the driver stops the unit at 70, refunds the attempt and splits
+GATE_TIER_RANK = {"typecheck": 1, "unit": 2, "debt": 3, "lint": 3, "browser": 4}   # cheapest first (gate_order.py enforces it per tree content)
+TIERS = ("static-only", "move-only", "browser")   # risk tiers a chunk can be landed under; only 'browser' runs the browser comparison
+EFFICIENCY_FLAG_RULES = ("NONLANDING", "SLOW_LANDING", "LONG_TURN", "UNUSED_CAPACITY", "GATE_ORDER", "REPEATED_REVERT", "BASE_CACHE", "OVERLAP", "NO_LANDING")
+
+
+def turn_cap_action(age_s: float, soft: int = AREA_SOFT_CAP_S, hard: int = AREA_HARD_CAP_S, grace: int = 120) -> str:
+    """What the driver does with a RUNNING area/follow-up turn of this age: 'ok' | 'soft' (the prompt already said land what passes) | 'kill' (stop the
+    unit past the hard cap plus a grace for the wrapper's own timeout; the attempt is refunded and the unlanded scope split into follow-up chunks)."""
+    return "kill" if age_s >= hard + grace else ("soft" if age_s >= soft else "ok")
+
+
+def capped_turn_outcome(has_active_followup_chunk: bool, split_possible: bool) -> str:
+    """After a capped turn: a follow-up chunk turn counts toward the chunk's budget ('chunk-budget'); otherwise split the area ('split') or, when there is
+    nothing to split, retry with the smallest-slice prompt ('retry-small'). The attempt is refunded in every case."""
+    return "chunk-budget" if has_active_followup_chunk else ("split" if split_possible else "retry-small")
+
+
+def overlaps_path(a: str, b: str) -> bool:
+    return a.startswith(b) or b.startswith(a)
+
+
+def disjoint_clash(mine: dict, others: list):
+    """Row 138 disjoint targets: no two concurrent chunks of ANY kind (area follow-up, cleanup of every item) may hold overlapping files.
+    mine / each other: {id, files: [paths or directory prefixes], since: epoch the files were taken, running: bool}. A running holder always blocks; an idle
+    holder (a chunk between its two turns) blocks only if it took its files EARLIER, so two idle holders never wait on each other. Returns the blocking holder or None."""
+    for o in others:
+        if o["id"] == mine["id"]:
+            continue
+        if not (o.get("running") or float(o.get("since") or 0) < float(mine.get("since") or 0)):
+            continue
+        if any(overlaps_path(p, q) for p in mine["files"] for q in o["files"]):
+            return o
+    return None
+
+
+def preflight_verdict(unit_direct: int, unit_within_hops: int, spec_files: int, all_specs_known_red: bool = False) -> str:
+    """Cheap, driver-side check of one cleanup target BEFORE a turn takes a slot: 'ok' (a unit test imports it), 'indirect' (a test reaches it only through an
+    importer), 'base-red' (only safety-net specs cover it and each holds a known-red base test), 'needs-characterization' (nothing tests it: write the test first
+    or skip it, never spend a full turn discovering that)."""
+    if unit_direct:
+        return "ok"
+    if unit_within_hops:
+        return "indirect"
+    if spec_files:
+        return "base-red" if all_specs_known_red else "ok"
+    return "needs-characterization"
+
+
+def preflight_order(verdicts: dict) -> list:
+    """Candidate order: covered first, then indirect, then base-red, then untested (flagged 'needs characterization first')."""
+    rank = {"ok": 0, "indirect": 1, "base-red": 2, "needs-characterization": 3}
+    return sorted(verdicts, key=lambda c: (rank.get(verdicts[c], 3), c))
+
+
+def gate_allowed(tier: str, rows: list) -> tuple:
+    """Fail-fast gate order over the rows recorded for ONE tree content ({tier, rc, skipped}): (allowed, why). No gate once one failed; a tier only after every
+    cheaper tier has a pass or a recorded skip. (gate_order.py is the runnable helper.)"""
+    if tier not in GATE_TIER_RANK:
+        return False, f"unknown tier {tier}"
+    if any(r.get("rc") not in (0, None) and not r.get("skipped") for r in rows):
+        return False, "a gate failed on this tree content: fix it first"
+    for g in range(1, GATE_TIER_RANK[tier]):
+        if not any(GATE_TIER_RANK.get(r["tier"]) == g and (r.get("rc") == 0 or r.get("skipped")) for r in rows):
+            return False, f"a cheaper gate (rank {g}) has not passed yet"
+    return True, ""

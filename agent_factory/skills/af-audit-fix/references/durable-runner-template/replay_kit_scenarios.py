@@ -814,7 +814,8 @@ def sc_campaign_throughput(e):
     out one item per lane (last lane first, '' when none is free); the disk lines hold well before the floor; identical media objects
     are hardlinked atomically while multipart parts and different content are left alone."""
     k = e.mod("campaign_core")
-    check([k.max_concurrent(m) for m in (12000, 10000, 9999, 6500, 6499, 0)] == [3, 3, 2, 2, 1, 1], "concurrency tiers")
+    check([k.max_concurrent(m) for m in (13000, 12000, 11999, 10000, 9999, 6500, 6499, 0)] == [4, 4, 3, 3, 2, 2, 1, 1], "concurrency tiers (4 at >= 12 GB, row 138)")
+    check(k.may_start(12500, 3)[0] and not k.may_start(11500, 3)[0] and not k.may_start(13000, 3, young=1)[0], "a 4th turn only at >= 12 GB projected")
     check(k.may_start(12000, 0, 0, 0)[0] and k.may_start(12000, 0, 0, 1)[0] and not k.may_start(12000, 0, 0, 2)[0],
           "12 GB, nothing running: two starts this tick, the third waits for measured memory")
     check(not k.may_start(12000, 1, young=1, n_new=1)[0], "a young turn's coming stack is not counted")
@@ -963,6 +964,75 @@ def sc_campaign_hard_limit_tiers_and_cache(e):
     check(p.returncode == 1 and "must be live" in p.stdout, "a cache-sourced base rerun must be refused")
 
 
+def sc_campaign_efficiency_gates_preflight_caps(e):
+    """Row 138: the efficiency report and its FLAG rules, the fail-fast gate order, the move-only tier, candidate preflight, the area turn cap and
+    disjoint targets for every kind of chunk."""
+    import json, os, subprocess, shutil, sys, tempfile
+    k = e.mod("campaign_core")
+    # turn cap
+    check([k.turn_cap_action(a) for a in (60, 2699, 2700, 4200, 4320, 9000)] == ["ok", "ok", "soft", "soft", "kill", "kill"], "turn cap: 45 min soft, 70 min hard (+ grace)")
+    check([k.capped_turn_outcome(True, True), k.capped_turn_outcome(False, True), k.capped_turn_outcome(False, False)] == ["chunk-budget", "split", "retry-small"], "capped turn outcome")
+    # disjoint targets: running always blocks, an older idle holder blocks, a younger idle holder does not
+    a = {"id": "area-fu", "files": ["apps/web/src/features/x/Y.tsx"], "since": 100, "running": False}
+    b = {"id": "cleanup-structure", "files": ["apps/web/src/features/x/"], "since": 200, "running": False}
+    c = {"id": "cleanup-clones", "files": ["apps/web/src/features/z/"], "since": 50, "running": True}
+    check(k.disjoint_clash(b, [a, c]) is a and k.disjoint_clash(a, [b]) is None and k.disjoint_clash(a, [{**b, "running": True}]) is not None and k.disjoint_clash(b, [c]) is None,
+          "disjoint targets: cleanup vs follow-up, older idle holder wins, running holder blocks, disjoint runs together")
+    # preflight
+    check([k.preflight_verdict(*x) for x in ((2, 5, 0), (0, 4, 0), (0, 0, 2), (0, 0, 2, True), (0, 0, 0))] == ["ok", "indirect", "ok", "base-red", "needs-characterization"], "preflight verdicts")
+    check(k.preflight_order({"u": "needs-characterization", "r": "base-red", "i": "indirect", "o": "ok"}) == ["o", "i", "r", "u"], "preflight order")
+    # fail-fast gate order (campaign_core view and the runnable helper)
+    check(k.gate_allowed("browser", [{"tier": "typecheck", "rc": 0}])[0] is False and k.gate_allowed("unit", [{"tier": "typecheck", "rc": 0}])[0]
+          and k.gate_allowed("browser", [{"tier": "typecheck", "rc": 0}, {"tier": "unit", "rc": 0}, {"tier": "debt", "rc": 0, "skipped": True}])[0]
+          and not k.gate_allowed("unit", [{"tier": "typecheck", "rc": 1}])[0], "gate order")
+    go = e.mod("gate_order")
+    root, td = Path(tempfile.mkdtemp(prefix="go-", dir=e.tmp)), Path(tempfile.mkdtemp(prefix="go-td-", dir=e.tmp))
+    os.environ["DEBT_TURN_DIR"] = str(td)
+    try:
+        g = lambda *x: subprocess.check_output(["git", "-C", str(root), *x], text=True).strip()
+        g("init", "-q"); g("config", "user.email", "t@example.invalid"); g("config", "user.name", "t")
+        (root / "a.ts").write_text("1\n"); g("add", "."); g("commit", "-qm", "b")
+        check(go.begin("pw", "browser", root) == go.REFUSED and go.run("tsc", "typecheck", ["bash", "-c", "exit 0"], root) == 0
+              and go.run("vt", "unit", ["bash", "-c", "exit 1"], root) == 1 and go.begin("dbt", "debt", root) == go.REFUSED, "helper: browser refused before the cheap gates, nothing after a failure")
+        check(all("seconds" in r for r in go.rows(td)), "gate timings are recorded")
+    finally:
+        os.environ.pop("DEBT_TURN_DIR", None)
+    # efficiency report: healthy window quiet, wasteful window flags with a fix category
+    ef = e.mod("efficiency")
+    now = 10_000_000.0
+    def turn(item, kind, n, ago, dur, result, outcome="ok", summary=""):
+        return {"n": n, "item": item, "item_kind": kind, "started": now - ago * 60, "ended": now - (ago - dur) * 60, "outcome": outcome, "result_status": result, "summary": summary, "gates": [], "timings": []}
+    data = lambda turns, **kw: {"turns": turns, "chunks": [], "ledger": [], "logs": [], "capacity": [], "engine": [], "conc": list(k.CONCURRENCY), "state_conc": None, "lanes": {}, **kw}
+    ok = [turn("cleanup-clones", "cleanup", i, 300 - 40 * i, 25, "landed") for i in range(1, 4)]
+    check(not ef.analyze(data(ok), 6 * 3600, now)["flags"], "a healthy window must raise no flag")
+    bad = [turn("cleanup-structure", "cleanup", i, 340 - 60 * i, 100, "reverted", summary="base browser gate red on sentinel %d" % i) for i in range(1, 4)]
+    rules = {f.split()[1] for f in ef.analyze(data(bad), 6 * 3600, now)["flags"]}
+    check({"NONLANDING", "LONG_TURN", "REPEATED_REVERT"} <= rules and set(rules) <= set(k.EFFICIENCY_FLAG_RULES), f"waste flags: {rules}")
+    # move-only verifier (needs node and a TypeScript install: MOVE_ONLY_TS, or skipped)
+    ts = os.environ.get("MOVE_ONLY_TS")
+    if shutil.which("node") and ts and Path(ts).exists():
+        tool = e.bindir / "move_only.cjs"
+        r2 = Path(tempfile.mkdtemp(prefix="mo-", dir=e.tmp))
+        h = lambda *x: subprocess.check_output(["git", "-C", str(r2), *x], text=True).strip()
+        h("init", "-q"); h("config", "user.email", "t@example.invalid"); h("config", "user.name", "t")
+        P = "mvpvu/apps/web/src/f/"
+        (r2 / P).mkdir(parents=True)
+        (r2 / P / "a.ts").write_text('export function one() { return 1; }\nexport function two() { return 2; }\nconst side = Date.now();\nexport const x = side;\n')
+        h("add", "."); h("commit", "-qm", "b"); base = h("rev-parse", "HEAD")
+        def case(edits, expect):
+            h("reset", "-q", "--hard", base); h("clean", "-fdq")
+            for f, t in edits.items():
+                (r2 / P / f).write_text(t)
+            h("add", "-A"); h("commit", "-qm", "c")
+            r = subprocess.run(["node", str(tool), str(r2), base, h("rev-parse", "HEAD"), ts], capture_output=True, text=True)
+            check((r.returncode == 0) == expect, f"move-only expected {expect}: {r.stdout[-400:]}")
+        case({"a.ts": 'import { one } from "./b";\nexport { one };\nexport function two() { return 2; }\nconst side = Date.now();\nexport const x = side;\n', "b.ts": "export function one() { return 1; }\n"}, True)
+        case({"a.ts": 'import { one } from "./b";\nexport { one };\nexport function two() { return 2; }\nconst side = Date.now();\nexport const x = side;\n', "b.ts": "export function one() { return 11; }\n"}, False)
+        case({"a.ts": 'import { one } from "./b";\nexport function two() { return 2; }\nexport const x = 1;\n', "b.ts": "export function one() { return 1; }\nexport const side = Date.now();\n"}, False)
+    else:
+        print("  (sc_campaign_efficiency_gates_preflight_caps: move-only verifier skipped, set MOVE_ONLY_TS=<path to typescript> to run it)")
+
+
 SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_proof_and_flake, sc_gate_static_rules,
              sc_gate_spelling_stored_literal_allowed, sc_gate_spelling_ui_copy_rejected_with_help, sc_gate_spelling_new_identifier_rejected,
              sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
@@ -972,4 +1042,4 @@ SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_
              sc_watchdog_one_pass_wires, sc_memguard_never_kills_a_main_process, sc_overseer_report_is_verified,
              sc_install_units_and_deploy_kit, sc_lane_reservations, sc_campaign_driver_core,
              sc_campaign_throughput, sc_campaign_cleanup_phase, sc_campaign_handoff_chain, sc_campaign_ready_lands_compare_progress,
-             sc_campaign_hard_limit_tiers_and_cache]
+             sc_campaign_hard_limit_tiers_and_cache, sc_campaign_efficiency_gates_preflight_caps]

@@ -9,9 +9,11 @@ Spec and owner rules: {{SPEC_FILES}}. The run directory is $A (the header gives 
 Crashed or failed units (`systemctl --user --failed`, the run's timers), driver heartbeat stale, items parked or stuck, turns failing or crash-looping, nothing landed for an hour. Where to look: {{STATUS_COMMANDS}}. Progress is landed shas, ratchet and debt metrics moving, and items changing state.
 
 ## 2. Is it not running as fast as it normally does?
-Compare this period with the recent past: landings and chunks per hour, metric deltas per hour, turn durations, gate durations, revert rate, how many turns end in "progress" without landing, and concurrency actually used versus allowed (`free -m`, idle lanes, idle gate slots). Your previous runs are in the header. If throughput dropped, find out why.
+REQUIRED when the run has a driver `efficiency` command (every campaign: `python3 $A/<campaign dir>/campaign.py efficiency`, 6 h and 24 h windows): run it. It reports turns, minutes, outcome mix, minutes per landing, revert and failure causes, gate order and time to first failure, idle capacity, overlap, base-cache hit rate and tokens per landing, per item and per chunk kind, and prints FLAG lines with a fix category. ACT ON EVERY FLAG in this run: fix its cause, or record in doctor.log, one line per flag, why it is not waste. The header lists the flags that were open when you started.
+THEN compare this period with the recent past: landings and chunks per hour, metric deltas per hour, turn durations, gate durations, revert rate, how many turns end in "progress" without landing, and concurrency actually used versus allowed (`free -m`, idle lanes, idle gate slots). Your previous runs are in the header. If throughput dropped, find out why.
 
 ## 3. Is there a clear source of waste?
+REQUIRED first: every FLAG line of the `efficiency` report is a clear source of waste until you show otherwise (fix, or a one-line reason in doctor.log). That is in addition to the hunt below, never instead of it.
 Find NEW waste, not only the kinds already seen. Work it out from first principles each run: where does wall-clock time and cost actually go (measure it: per-turn and per-gate durations, time items sit waiting, time lanes and slots sit idle, tokens and cost per landed change), and challenge each big or frequent step: can it be skipped, cached, shared, batched, parallelized, made cheaper, or done once instead of many times? Look at the slowest and most frequent steps first. Any step that costs a lot and does not change the outcome is waste; fix it even if it matches no example below.
 The examples below are past findings, kept to calibrate on. They are NOT the list to check; a run that only re-checks them has not answered this question:
 - Identical expensive work repeated: base-tree runs re-run for every chunk (cache per sha), rebuilds, reinstalls, duplicate media copies (hardlink).
@@ -23,6 +25,7 @@ The examples below are past findings, kept to calibrate on. They are NOT the lis
 - Retry loops: the same signature retried, reverts not classified, "progress" turns repeating.
 - Activity-based watchers instead of outcome-based ones.
 - Full node_modules copies (hardlink them) and duplicate media.
+A MISSED SPEED-UP IS A DOCTOR FAILURE. If the owner or the coordinator ever finds an obvious speed-up that `efficiency` did not flag and you did not fix, you have failed: fix it, AND add a new FLAG rule for it to the run's `efficiency.py` (a rule that would have fired on the data, with its fix category) plus a test, through the normal safe install, so the same kind of waste is caught automatically next time.
 Data to mine: turn logs and timings, the cleanup ledger, the run's logs, gate logs, engine usage (`shared/engine/events.jsonl`), lane usage, memory logs. When you find a new kind of waste, append it as a new example line to this list in the run's `doctor-prompt.md` (through the normal safe install) AND as a line in `shared/lessons.md`, so later runs know it too.
 {{EXTRA_QUESTIONS}}
 ## How to fix
@@ -35,6 +38,7 @@ Data to mine: turn logs and timings, the cleanup ledger, the run's logs, gate lo
 Append to `$A/{{DOCTOR_DIR}}/doctor.log`, exactly:
   <ISO time> <run id> verdict=<OK|FIXED|STUCK> model=<model>
     found: <one line: landed since last run, throughput vs normal, and the main problem or waste, or "on pace: <what landed>">
+    flags: <every efficiency FLAG rule that fired, each as RULE subject: fixed (what) | not waste (why); or "none fired" (campaigns)>
     changed: <one line, or "nothing">
     undo: <only if you changed something>
-OK only if work landed since the last run, throughput is normal, and you found no clear waste. STUCK if a problem remains that you could not fix; say what you tried. Also refresh the status block at the top of the morning report with one plain sentence on progress and speed.
+OK only if work landed since the last run, throughput is normal, and you found no clear waste. (In a campaign an unexplained efficiency FLAG is itself clear waste, so it is never OK.) STUCK if a problem remains that you could not fix; say what you tried. Also refresh the status block at the top of the morning report with one plain sentence on progress and speed.

@@ -8,6 +8,8 @@ Rules, all binding:
 - Ratchets only tighten: lower the baseline for what you removed. Never raise a baseline or add a suppression.
 - No UI text additions. American spelling.
 
+Gate order is fail-fast (row 138): typecheck, then the related unit tests, then check:debt / lint, then the browser comparison, each through the driver's `gate` helper (`gate_order.py`: begin/end/run/skip), stopping at the first failure; the helper refuses a later tier before the cheaper ones passed on this tree content and records the timings the doctor reads. A file split that only MOVES whole top-level declarations (AST of each unchanged, only import/export lines rewritten) is tier `move-only` (`move_only.cjs`, driver command `move-only`): it lands with typecheck, related units, check:debt and overlap and WITHOUT the browser gate; prefer such splits, largest file first; a split that changes code keeps the full gate. If the driver's preflight says a target has no unit test and no spec, write the characterization test first or skip it.
+
 Tier gates: {tier_rules}
 
 Write {turn}/result.json: {"summary", "changed_files", "tier", "metrics_before", "metrics_after", "skipped": [], "follow_up": [], "tests": [{"command", "passed", "output_tail"}]} and {turn}/handoff.md. Reply with one short paragraph.

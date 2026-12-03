@@ -238,3 +238,34 @@ all generic (templates in `durable-runner-template/`):
   families). If that turn still does not land, the DRIVER splits the unlanded diff into follow-up chunks (<= 12 files / 500 lines, docs and
   specs first), each on a fresh branch from the integration branch, scheduled one at a time like cleanup chunks (own lane, only its files
   held, so cleanup and other areas run beside it), gated small, landed or ABANDONED after 2 turns (reported, never held), recorded in the ledger.
+
+## Throughput IV: the doctor must find speed-ups on its own, and six obvious ones (row 138, 2026-12-03)
+
+After twelve hours the coordinator, not the doctor, spotted that roughly half of all turn time ended reverted or not landed (cleanup-structure 274 min and 0
+landings, clones/conventions 308 min and 4 landings, one area at ~103 min per turn, another at 306 min for one landing). Owner: "make sure the watch dog picks
+up on ideas like that so that next time I ask there won't be any obvious ways to speed it up." Two parts, all generic (templates in `durable-runner-template/`):
+
+- **`efficiency` (driver command, `efficiency.py`)** reports minutes, outcome mix, minutes per landing, revert/failure causes, gate order and time to first failure,
+  idle capacity, overlap conflicts, base-cache hit rate and tokens per landing per item and per chunk kind, and prints FLAG lines with a fix category
+  (rules: NONLANDING, SLOW_LANDING, LONG_TURN, UNUSED_CAPACITY, GATE_ORDER, REPEATED_REVERT, BASE_CACHE, OVERLAP, NO_LANDING; see doctor-required.md). The doctor prompt
+  requires running it and acting on every FLAG (fix, or one line in doctor.log saying why it is not waste), `doctor.template.sh` puts the open flags in the header
+  and records `flags: MISSING` when an entry does not answer them, and a speed-up the owner finds that no FLAG named is a doctor failure that adds a new FLAG rule + test.
+  The driver samples capacity every tick (`capacity.jsonl`: memory, running, ready, waiting) so idle slots are measured, not guessed.
+- **Six speed-ups**, each enforced by code, not only by prompt:
+  1. *Move-only structure splits* (`move_only.cjs`, command `move-only`, tier `move-only`): a split that moves whole top-level declarations unchanged into new modules and
+     only rewrites import/export lines is verified mechanically (AST identical per moved declaration; every other statement stays in its file, unchanged and in order;
+     no import rewired to a different implementation; inert initializers only, which includes reads of the file's own imports) and lands with typecheck, related units and
+     check:debt, no browser gate. Function-length splits that change code keep the full gate. The structure prompt prefers move-only splits, largest files first; the ledger records the tier.
+  2. *Fail-fast gate order* (`gate_order.py`, command `gate`): typecheck, related units, check:debt/lint, then the browser comparison, every chunk and area gate through the
+     helper, which refuses a later tier before the cheaper ones passed on this tree content, stops everything after a failure, and records timings per gate
+     (ledger and `efficiency` read them). Reverts are classified by cause (base-red, infrastructure, wrong target, lint limit, candidate regression) and each systemic cause is
+     fixed at its source, then the targets are re-queued where safe.
+  3. *Candidate preflight*: before a cleanup chunk takes a slot the driver checks its targets with a few `git grep`s (unit tests importing it, directly or one hop away; safety-net specs
+     naming it; known-red base tests among them) and orders covered candidates first; untested ones are chosen only when nothing else is left and carry a "needs characterization
+     first" block in the prompt.
+  4. *Turn time cap*: area and follow-up turns have a 45 min soft cap (the prompt says land what passes or hand back smaller follow-ups) and a 70 min hard cap: the driver stops the unit,
+     refunds the attempt, snapshots uncommitted work and splits the unlanded scope into follow-up chunks (a follow-up chunk turn counts toward the chunk's budget instead).
+  5. *Concurrency*: 4 turns at MemAvailable >= 12 GB, 3 at >= 10, 2 at >= 6.5, else 1, with the per-stack estimate recalibrated for production-build lanes (~1.0 GB stack,
+     2500 MB per started turn, 1500 MB per young turn).
+  6. *Disjoint targets*: no two concurrent chunks of any kind may hold overlapping files (cleanup vs cleanup and cleanup vs follow-up included); an idle holder blocks only if it took
+     its files earlier, so two idle holders never wait on each other.

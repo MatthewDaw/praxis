@@ -38,6 +38,11 @@ case "$MODEL" in sonnet|opus) ;; *) MODEL=opus;; esac
   [ -n "$TRIG" ] && echo "STARTED BY A WIRE (treat as stalled until proved otherwise): $TRIG"
   echo "Last doctor.log entries:"; tail -n 16 "$DLOG" | cut -c1-300
   echo
+  # row 138: the efficiency FLAGs open right now (campaign runs); the prompt requires acting on each one
+  EFF=""
+  [ -f "$C/campaign.py" ] && EFF=$(timeout 120 python3 "$C/campaign.py" efficiency --flags-only 2>/dev/null | cut -c1-420 | head -n 40)
+  echo "Open efficiency FLAGs at start (python3 $C/campaign.py efficiency for the full report):"; echo "${EFF:-(none)}"
+  echo
   cat "$C/doctor-prompt.md"
 } >"$RD/prompt.md"
 
@@ -79,6 +84,10 @@ with open(sh / "model-spend.jsonl", "a") as f:
 (rd / "result.txt").write_text(str(res.get("result", "(no result event)")))
 json.dump({"rc": rc, "cost": cost, "num_turns": res.get("num_turns"), "is_error": res.get("is_error"), "ended": time.time()}, open(rd / "done.json", "w"), indent=1)
 PY
+# row 138: an entry must answer every open efficiency FLAG ("flags:" line); a missing answer is recorded for the next run and the owner
+if [ -n "${EFF:-}" ] && tail -n +"$((lines_before + 1))" "$DLOG" | grep -q "$RUN_ID verdict=" && ! tail -n +"$((lines_before + 1))" "$DLOG" | grep -q "^ *flags:"; then
+  echo "    flags: MISSING -- $(echo "$EFF" | wc -l) efficiency FLAG line(s) were open and this entry does not answer them (fix each or say why it is not waste)" >>"$DLOG"
+fi
 if ! tail -n +"$((lines_before + 1))" "$DLOG" | grep -q "$RUN_ID verdict="; then
   { echo "$(stamp) $RUN_ID verdict=STUCK model=$MODEL"
     echo "    found: the doctor ended (rc $rc) without writing its entry; see $RD/result.txt"
