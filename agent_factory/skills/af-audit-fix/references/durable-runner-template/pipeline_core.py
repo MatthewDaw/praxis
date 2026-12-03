@@ -253,6 +253,7 @@ class Pipeline:
         self.complete_file = self.sh / "run-complete.json"
         self.blockers_file = self.sh / "completion-blockers.json"
         self.pause_file = self.sh / "deliberate-pause.json"   # row 123: an owner's deliberate pause (see paused())
+        self.reverify_file = self.sh / "reverify-held.json"   # row 132: foreign code landed under held failures (see reverify_stale_held())
 
     def lane_reserved(self, lane) -> dict | None:
         """The reservation entry of a lane another party owns (see lane_reservation), or None."""
@@ -808,6 +809,11 @@ class Pipeline:
             self._unstall(fr, case)
             wj(self.final_file, fr)
             cs = self.recheck()["cases"].get(case, {})
+            rv = self.lease(case).get("reverify") or {}
+            if rv.get("tip") == tip and int(self.lease(case).get("attempts") or 0) == int(rv.get("attempts") or 0):
+                # row 132: a failure held across a foreign merge passes on the new tip with no writer turn since: fixed by that code
+                self.set_recheck(case, closed_as="fixed-by-merge")
+                cs = self.recheck()["cases"].get(case, {})
             if cs.get("state") in ("landed", "rechecking"):
                 no_change = cs.get("kind") in ("no-change", "triage") or cs.get("reopened_from") == CNR
                 self.set_recheck(case, state="repaired" if not no_change else CNR,
@@ -820,7 +826,9 @@ class Pipeline:
                     self.decide(case, CNR, reasons=["passed its browser check on the tip without a change"])
             return
         if verdict == "failed":
-            fr.get("passed", {}).pop(case, None)   # a later failure supersedes a carried pass
+            old = fr.get("passed", {}).pop(case, None)   # a later failure supersedes a carried pass
+            if old:
+                fr.setdefault("superseded_passes", {})[case] = old   # row 132: kept, so the requeue knows it is a regression
             self._unstall(fr, case)
             wj(self.final_file, fr)
             self.final_failed(case, f"final-pass sweep {fr.get('round')} on {tip[:12]} failed", result)
@@ -906,6 +914,15 @@ class Pipeline:
             wj(self.tracked, tracked)
             self.decide(case, "regression-lease", reasons=[str(note)[:300]])
         lease["final_pass"] = True
+        prior = (self.final().get("superseded_passes") or {}).get(case) or (
+            "passed a recheck" if str(self.recheck()["cases"].get(case, {}).get("recheck_verdict") or "").startswith("passed") else None)
+        if prior and not fresh and not lease.get("regression") and int(lease.get("attempts") or 0) < self.attempt_cap(lease):
+            # row 132: passed once, fails now -> never just re-fixed: hands-on (strong model) with its history
+            lease.update(regression=True, regression_ts=now(), regression_prior=str(prior)[:200])
+            self.save_lease(case, lease)
+            self.escalate_hands_on(case, f"REGRESSION: it passed before ({str(prior)[:120]}) and fails now; find the change that broke it "
+                                         "(git log / bisect over what landed since that pass) and fix the shared cause")
+            lease = self.lease(case)
         reproduces = lease.pop("no_change_routed", None) or lease.get("triage")
         lease.pop("triage", None)
         attempts = int(lease.get("attempts") or 0)
@@ -957,6 +974,33 @@ class Pipeline:
             return "candidates at the gate"
         return None
 
+    def reverify_stale_held(self, tip: str) -> list[str]:
+        """Row 132: failures held across code the pipeline did not land (shared/reverify-held.json, written by whoever merged
+        it -- e.g. a debt campaign resuming a paused audit) are re-verified by the next sweep on `tip` before any writer
+        touches them: they leave the hold as 'landed, awaiting the sweep' (attempts kept). A pass there closes the case as
+        fixed-by-merge; a failure is held on the new tip and released at that sweep's end. Never under a deliberate pause;
+        without the marker a held failure on an older tip (a repair landed mid-sweep) is released as before. The marker is
+        moved to shared/reverify-held.done-<ts>.json, never deleted."""
+        if self.paused() or not self.reverify_file.exists():
+            return []
+        held = rj(self.held_file, {})
+        stale = [c for c, h in held.items() if h.get("tip") and h["tip"] != tip]
+        for case in stale:
+            entry = held.pop(case)
+            lease = self.lease(case)
+            if lease.get("state") not in ACTIVE:
+                lease.update(state="landed", final_pass=True, reverify={"held_tip": entry.get("tip"), "tip": tip, "ts": now(),
+                                                                        "attempts": int(lease.get("attempts") or 0)})
+                self.save_lease(case, lease)
+            self.set_recheck(case, state="landed", reverify={"held_tip": entry.get("tip"), "tip": tip, "ts": now()})
+            self.decide(case, "reverify", reasons=[f"held on {str(entry.get('tip'))[:12]}; re-verified on {tip[:12]} before any writer"])
+        wj(self.held_file, held)
+        marker = rj(self.reverify_file, {}) or {}
+        marker.update(consumed_ts=now(), consumed_tip=tip, cases=stale)
+        wj(self.reverify_file, marker)
+        self.reverify_file.replace(self.sh / f"reverify-held.done-{int(now())}.json")
+        return stale
+
     def rounds_advance(self, tip: str, touched_units: dict | None = None, original_verdicts: dict | None = None) -> dict:
         """sweep -> (all checks accounted) -> fix -> (drained) -> next sweep over open cases only -> ... -> done."""
         fr = self.final()
@@ -964,6 +1008,8 @@ class Pipeline:
             return fr
         if fr.get("phase") == "sweep" and not self.sweep_left(fr):
             fr = self.end_sweep()
+        if fr.get("phase") == "fix":
+            self.reverify_stale_held(tip)   # row 132: before any held failure goes to a writer
         held = rj(self.held_file, {})
         if fr.get("phase") == "fix" and held and not self.paused():
             # failures kept held by a deliberate pause (row 123) are released once it is lifted

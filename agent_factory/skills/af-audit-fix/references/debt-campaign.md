@@ -135,3 +135,42 @@ resume step); append a 3-6 line entry (`verdict=OK|FIXED|STUCK`, found, changed,
   context besides the prompt; the doctor re-reads live state itself.
 - Verify: start the unit once by hand, show the appended `doctor.log` entry and the timer's next run; test the escalation on
   fake logs (FIXED+FIXED same problem -> opus, STUCK -> opus, OK -> sonnet).
+
+## The hand-off chain to the paused audit (row 132, 2026-12-02)
+
+final gate -> merge into the audit's landing branch -> resume -> audit completion -> owner report must run with nobody watching
+and never deadlock. Each link is code, not a prompt:
+
+- Parked work never holds the chain. A parked AREA (or cleanup item) is settled for the land order of later areas, cleanup
+  pass 2, the phase and the final gate (`campaign_core.dep_settled`); the final-gate prompt lists the parked areas and gates
+  what landed. A parked HAND-OFF item (final gate, merge, push key, resume, report) escalates at once (ALERT + doctor trigger)
+  and is re-armed on the strong model after 30 min / 1 h / 2 h / 4 h with a fresh turn budget and the parked reason in its
+  prompt (`campaign_core.rearm_due`).
+- The resume is done by the DRIVER, deterministically: no campaign turn or debt job running (left-over jobs stopped after a
+  grace period), the landing branch contains the merged work, the landing checkout moved to the merged tip (a checkout left
+  stale by `update-ref` is moved with `git read-tree -m -u <pre> HEAD`, `campaign_core.checkout_move`; the merge prompt says
+  `git -C <landing> merge --ff-only <merge sha>`, never update-ref of a checked-out branch), the repair work branch
+  fast-forwarded when it has no commits of its own, EVERY audit tree's node_modules matched to the merged lockfile (from a
+  tree installed from the same lockfile, stamp `node_modules/.audit-deps-lock`, else `npm ci`; `campaign_core.deps_source` --
+  the pipeline's original copies from the pin are wrong after a dependency change), each reserved lane put down with the lane
+  helper, `shared/reverify-held.json` written, the reservations and the pause MOVED to backups, the repair timer and the
+  doctor timer enabled, one ops-notes line with the exact UNDO.
+- The resume is DONE only when `campaign_core.resume_checks` all hold: pause gone, lanes released, repair timer enabled and
+  active, the watcher on, no held failure still on the old tip, the final pass sweeping the new tip, a recheck worker running.
+  Not within 30 min -> doctor escalation. While the audit runs, a sweep with no recheck worker, queued repairs with no writer,
+  or candidates with no gate for 20 min escalates to the doctor.
+- Held failures are re-verified before any writer: with `shared/reverify-held.json`, `Pipeline.reverify_stale_held` takes
+  every held failure recorded on an older tip out of the hold as "landed, awaiting the sweep" (attempts kept); the next sweep
+  checks it on the merged tip. A pass closes it `fixed-by-merge`; a failure is held on the new tip and released to writers at
+  that sweep's end. Without the marker an older held tip (a repair landed mid-sweep) is released as before. Optionally
+  (`resample_carried`) the first sweep after the merge also re-checks one carried pass per unit.
+- A case that passed before and fails now is a REGRESSION: hands-on on the strong model with its history (never just re-fixed).
+- Fixtures follow the code: the kit fingerprint covers the in-repo fixture kit at the landing tip, so the merge re-provisions
+  every stack once; stacks provision from the served tree's in-repo kit when it has one. Every lane's Postgres gets the larger
+  memory limit (the OOM kills were not specific to the debt lanes).
+- Audit completion waits for the strict completion guard (empty blockers, run-complete on a tip that holds the merged work),
+  then the final owner report. The narrative report refresh never takes the only slot ahead of a hand-off item.
+- Verify with a REHEARSAL, never on the live run: a scratch root (copy of the state, a scratch bare repo with the live objects
+  as alternates, sparse worktrees), every systemctl / systemd-run / lane helper call recorded instead of run; step through
+  "all items done" -> final gate -> merge (simulated commit) -> resume (dry run first, then for real in the scratch root) ->
+  the pipeline's sweep of the held failures on a sandbox copy of the shared state -> completion -> report.

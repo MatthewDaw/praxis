@@ -696,7 +696,44 @@ def sc_deliberate_pause(e):
     check(p.lease("B")["state"] == "new" and not e.core.rj(p.held_file, {}), f"lifting the pause did not release the held failure: {p.lease('B')}")
 
 
-SCENARIOS = [sc_convergence_stop, sc_attempt_caps, sc_cannot_reproduce_closes, sc_no_change_in_loop_goes_to_recheck,
+def sc_reverify_stale_held(e):
+    """Row 132: failures held under a deliberate pause while foreign code (a debt merge) lands are re-verified by a sweep on the new
+    tip BEFORE any writer: a pass closes as fixed-by-merge, a failure is held on the new tip and released at that sweep's end, a case
+    that passed before and fails now goes hands-on as a REGRESSION. Without the marker an older held tip is released as before."""
+    p = e.pipeline()
+    p.start_final_pass(["A", "B", "C"])
+    for c in ("A", "B", "C"):
+        e.lease(p, c, state="landed")
+        p.set_recheck(c, state="landed")
+    p.rounds_advance("t1")
+    e.core.wj(p.pause_file, {"since": time.time(), "why": "technical debt"})
+    p.record_verdict("C", "passed", "t1")
+    fr = p.final(); fr["passed"].pop("C"); e.core.wj(p.final_file, fr)   # C passed in an earlier round, then failed: a carried pass superseded
+    fr = p.final(); fr.setdefault("passed", {})["C"] = {"build": "t0", "round": 0}; e.core.wj(p.final_file, fr)
+    for c in ("A", "B", "C"):
+        p.record_verdict(c, "failed", "t1")
+    p.rounds_advance("t1")
+    check(set(e.core.rj(p.held_file, {})) == {"A", "B", "C"}, "the paused sweep did not keep its failures held")
+    p.pause_file.unlink()
+    e.core.wj(p.reverify_file, {"why": "debt/main merged", "tip": "t2"})
+    fr = p.rounds_advance("t2")
+    check(all(p.lease(c)["state"] == "landed" for c in ("A", "B", "C")), f"a failure held on the old tip went to a writer: {[p.lease(c)['state'] for c in 'ABC']}")
+    check(fr["phase"] == "sweep" and fr["tip"] == "t2" and set(fr["run_cases"]) == {"A", "B", "C"}, f"no sweep on the new tip: {fr.get('phase')} {fr.get('run_cases')}")
+    check(not p.reverify_file.exists() and list(p.sh.glob("reverify-held.done-*.json")), "the marker was not moved away after use")
+    p.record_verdict("A", "passed", "t2")
+    p.record_verdict("B", "failed", "t2")
+    p.record_verdict("C", "failed", "t2")
+    fr = p.rounds_advance("t2")
+    check(p.recheck()["cases"]["A"].get("closed_as") == "fixed-by-merge", "a pass on the new tip did not close as fixed-by-merge")
+    check(p.lease("B")["state"] == "new" and not p.lease("B").get("regression"), f"a real failure was not released to writers: {p.lease('B')}")
+    check(p.lease("C").get("regression") and p.lease("C").get("owner_hands_on"), f"a case that passed before did not go hands-on as a regression: {p.lease('C')}")
+    p2 = e.pipeline()   # without the marker: an older held tip (a repair landed mid-sweep) is released to writers as before
+    e.core.wj(p2.held_file, {"D": {"note": "x", "tip": "t1"}})
+    e.lease(p2, "D", state="landed")
+    check(p2.reverify_stale_held("t3") == [], "re-verified without the marker")
+
+
+SCENARIOS = [sc_reverify_stale_held, sc_convergence_stop, sc_attempt_caps, sc_cannot_reproduce_closes, sc_no_change_in_loop_goes_to_recheck,
              sc_verify_first, sc_verify_first_verbatim, sc_missing_lease_is_queued, sc_rejudge_speed_pass,
              sc_checker_rules, sc_gate_mechanical, sc_rounds_cycle, sc_later_failure_supersedes_pass,
              sc_converge_stall_never_unverifiable, sc_hands_on_stale_release, sc_writers_by_memory, sc_triage,

@@ -45,7 +45,14 @@ repo-wide ratchet baselines -- complexity, oversized files/functions, clone fami
                                            that depends on it can still run and the report says why a target was missed
   order_with_share(ready, running, is_cleanup)
                                            one guaranteed slot for cleanup beside the other items (else it starves until they thin out)
-Stdlib only; no project names, hosts or paths."""
+Stdlib only; no project names, hosts or paths.Hand-off chain (row 132; a parked area held the final gate forever, a parked hand-off item stopped the chain, and a resume that
+moved two files never proved the pipeline ran on the merged tip):
+  dep_settled(status, kind)                done, or a parked area/cleanup item (the final gate reports it and goes on)
+  rearm_due(parked_at, rearms)             a parked hand-off item re-arms on the strong model after 30 min / 1 h / 2 h / 4 h
+  checkout_move(head, tip, dirty, ...)     ok | read-tree (checkout left stale by update-ref) | ff | refuse
+  deps_source(want, candidates)            a tree installed from the SAME lockfile, else None (npm ci); never the pin's modules
+  resume_checks(facts)                     the resume is done only when the pipeline really runs on the new tip
+"""
 from __future__ import annotations
 
 import collections
@@ -356,3 +363,53 @@ def order_with_share(ready: list, running: list, is_cleanup) -> list:
     if running and not any(is_cleanup(x) for x in running):
         return [x for x in ready if is_cleanup(x)] + [x for x in ready if not is_cleanup(x)]
     return list(ready)
+
+
+# ---- hand-off chain (row 132): final gate -> merge -> resume -> audit completion -> report, never a deadlock ----------------------
+# A parked area held the final gate (and the land order, and cleanup pass 2) forever; a parked hand-off item stopped the whole chain;
+# the resume was a model turn that moved two files and nothing checked the pipeline then ran on the merged tip; the landing checkout
+# was left stale by update-ref, and every audit tree kept node_modules from the original pin although the merge changed the lockfile.
+HANDOFF_REARM_S = (1800, 3600, 7200, 14400)
+
+
+def dep_settled(status, kind) -> bool:
+    """A dependency is satisfied when done; a parked work item (area or cleanup) is settled too: the final gate proceeds with what
+    landed and reports what was parked."""
+    return status == "done" or (status == "parked" and kind in ("area", "cleanup"))
+
+
+def rearm_due(parked_at, rearms, t=None, backoff=HANDOFF_REARM_S) -> bool:
+    """A parked HAND-OFF item (final gate, merge, resume, report) is re-armed on the strong model after a growing backoff, with a fresh
+    turn budget and the parked reason in its prompt; it escalates (ALERT + doctor) when it parks. Areas stay parked and are reported."""
+    return (t if t is not None else time.time()) >= float(parked_at or 0) + backoff[min(int(rearms or 0), len(backoff) - 1)]
+
+
+def checkout_move(head, tip, dirty, index_tree=None, pre_tree=None, files_match_index=False) -> str:
+    """How to bring a landing checkout to the merged tip: 'ok' | 'read-tree' (the branch was moved by update-ref under the checkout:
+    index == the pre-merge tree and the files match it -> `git read-tree -m -u <pre> HEAD`, nothing local is lost) | 'ff' | 'refuse'."""
+    if head == tip and not dirty:
+        return "ok"
+    if head == tip and index_tree and index_tree == pre_tree and files_match_index:
+        return "read-tree"
+    if not dirty and head != tip:
+        return "ff"
+    return "refuse"
+
+
+def deps_source(want, candidates):
+    """candidates: [(tree, installed lockfile blob or None)]: the first tree whose node_modules were installed from the lockfile blob
+    `want` (stamp node_modules/.audit-deps-lock), else None -> npm ci. Never the pin's modules after a dependency change."""
+    return next((tree for tree, have in candidates if want and have == want), None)
+
+
+def resume_checks(f: dict) -> list:
+    """[(check, ok)]: the resume is done only when every check holds (else it escalates after a while). f: pause_present,
+    reserved_lanes, repair_timer_enabled, repair_timer_active, watcher_enabled, held_tips, landing_tip, final_phase, final_tip,
+    recheck_running."""
+    return [("pause lifted", not f.get("pause_present")),
+            ("lane reservations released", not f.get("reserved_lanes")),
+            ("repair timer enabled and active", bool(f.get("repair_timer_enabled") and f.get("repair_timer_active"))),
+            ("AI watcher timer enabled", bool(f.get("watcher_enabled"))),
+            ("held failures wait for a sweep on the new tip", all(t == f.get("landing_tip") for t in f.get("held_tips") or [])),
+            ("the final pass sweeps the new tip", f.get("final_phase") == "done" or (f.get("final_tip") == f.get("landing_tip") and f.get("final_phase") in ("sweep", "fix"))),
+            ("a recheck worker runs the sweep", f.get("final_phase") != "sweep" or bool(f.get("recheck_running")))]

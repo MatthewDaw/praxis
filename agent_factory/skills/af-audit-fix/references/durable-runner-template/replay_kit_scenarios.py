@@ -872,6 +872,25 @@ def sc_campaign_cleanup_phase(e):
     check(k.order_with_share(["area-a", "cleanup-x"], ["cleanup-y"], cl) == ["area-a", "cleanup-x"], "a second cleanup slot jumped the queue")
 
 
+def sc_campaign_handoff_chain(e):
+    """Row 132: the hand-off chain never deadlocks and a resume is proved, not assumed."""
+    k = e.mod("campaign_core")
+    check(k.dep_settled("parked", "area") and k.dep_settled("done", "final-gate") and not k.dep_settled("parked", "final-gate"),
+          "a parked area must not hold the final gate; a parked hand-off item is not 'done'")
+    check(not k.rearm_due(1000, 0, t=1000 + 1799) and k.rearm_due(1000, 0, t=1000 + 1800) and not k.rearm_due(1000, 3, t=1000 + 14399),
+          "re-arm backoff 30 min, growing to 4 h")
+    check(k.checkout_move("t", "t", False) == "ok" and k.checkout_move("t", "t", True, "T0", "T0", True) == "read-tree"
+          and k.checkout_move("t", "t", True, "T9", "T0", True) == "refuse" and k.checkout_move("s", "t", False) == "ff"
+          and k.checkout_move("s", "t", True) == "refuse", "checkout move rules")
+    check(k.deps_source("L2", [("pin", "L1"), ("canon", "L2")]) == "canon" and k.deps_source("L3", [("pin", "L1")]) is None,
+          "node_modules must come from a tree installed from the same lockfile")
+    f = {"pause_present": False, "reserved_lanes": [], "repair_timer_enabled": True, "repair_timer_active": True, "watcher_enabled": True,
+         "held_tips": [], "landing_tip": "t2", "final_phase": "sweep", "final_tip": "t2", "recheck_running": True}
+    check(all(ok for _, ok in k.resume_checks(f)), "a running pipeline on the new tip failed the resume checks")
+    for key, bad in (("held_tips", ["t1"]), ("final_tip", "t1"), ("recheck_running", False), ("pause_present", True), ("repair_timer_active", False)):
+        check(not all(ok for _, ok in k.resume_checks({**f, key: bad})), f"resume verified with {key}={bad}")
+
+
 SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_proof_and_flake, sc_gate_static_rules,
              sc_gate_spelling_stored_literal_allowed, sc_gate_spelling_ui_copy_rejected_with_help, sc_gate_spelling_new_identifier_rejected,
              sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
@@ -880,4 +899,4 @@ SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_
              sc_recheck_memory_sustained_and_triage, sc_lane_stack_hooks, sc_sweep_sees_current_scenario_and_fixtures, sc_fixture_kit_contract,
              sc_watchdog_one_pass_wires, sc_memguard_never_kills_a_main_process, sc_overseer_report_is_verified,
              sc_install_units_and_deploy_kit, sc_lane_reservations, sc_campaign_driver_core,
-             sc_campaign_throughput, sc_campaign_cleanup_phase]
+             sc_campaign_throughput, sc_campaign_cleanup_phase, sc_campaign_handoff_chain]
