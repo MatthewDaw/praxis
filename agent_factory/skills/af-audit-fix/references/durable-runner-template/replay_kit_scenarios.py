@@ -916,6 +916,53 @@ def sc_campaign_ready_lands_compare_progress(e):
     check(stuck is None and k.stuck_for(f1, fp, since, 100 + 7300)[2] and k.stuck_for(f1, fp, since, 100 + 60)[2] is None, "stuck_for")
 
 
+
+def sc_campaign_hard_limit_tiers_and_cache(e):
+    """Row 134: the area hard limit and follow-up chunks, the base-result cache and the gate_compare live-rerun rule."""
+    import argparse, json, os, subprocess, sys
+    k = e.mod("campaign_core")
+    check(not k.hard_limit(2) and k.hard_limit(3) and k.hard_limit(7), "the land-now prompt starts at the 3rd used turn")
+    check(k.hard_limit_outcome(True, "progress") == "split" and k.hard_limit_outcome(True, "failed") == "split"
+          and k.hard_limit_outcome(True, "landed") == "normal" and k.hard_limit_outcome(False, "progress") == "normal", "only a land-now turn that did not land splits")
+    rows = {f"apps/web/src/features/x{i}/f{j}.ts": 60 for i in range(6) for j in range(4)} | {"docs/debt/area.md": 10}
+    ch = k.followup_chunks(rows, lambda f: "/".join(f.split("/")[:5]) + "/" if f.startswith("apps/") else f)
+    check(ch[0]["files"] == ["docs/debt/area.md"] and sum(len(c["files"]) for c in ch) == len(rows)
+          and all(len(c["files"]) <= k.FU_MAX_FILES and c["lines"] <= k.FU_MAX_LINES + 60 for c in ch), f"follow-up chunks must be small, lossless, docs first: {[(len(c['files']), c['lines']) for c in ch]}")
+    check(k.chunk_after_turn(1, True) == "landed" and k.chunk_after_turn(1, False) == "continue" and k.chunk_after_turn(2, False) == "abandoned", "chunk lifecycle")
+    bc = e.mod("base_cache")
+    root = e.tmp / "bc"
+    (root / "tree/mvpvu/e2e/safety-net/specs/a").mkdir(parents=True)
+    (root / "tree/mvpvu/e2e/safety-net/specs/a/x.spec.ts").write_text("1")
+    subprocess.check_call(["git", "init", "-q", str(root / "w")])
+    for kv in (("user.email", "t@example.invalid"), ("user.name", "t")):
+        subprocess.check_call(["git", "-C", str(root / "w"), "config", *kv])
+    (root / "w/f").write_text("1")
+    subprocess.check_call(["git", "-C", str(root / "w"), "add", "."]); subprocess.check_call(["git", "-C", str(root / "w"), "commit", "-qm", "c"])
+    sha = subprocess.check_output(["git", "-C", str(root / "w"), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.check_call(["git", "init", "-q", "--bare", str(root / "repo.git")])
+    subprocess.check_call(["git", "-C", str(root / "w"), "push", "-q", str(root / "repo.git"), "HEAD:refs/heads/debt/main"], stderr=subprocess.DEVNULL)
+    bc.A, bc.C = root, root / "debt-campaign"; bc.CACHE = bc.C / "base-cache"
+    os.environ["BASE_CACHE_FINGERPRINT_CMD"] = "echo fp1"
+    calls = []
+    def runner(kind, tree, ws, files, lane):
+        calls.append(list(files)); return {f"{files[0]}::t::p": "passed"}
+    ns = lambda **kw: argparse.Namespace(**{**dict(kind="playwright", sha=sha, specs=["e2e/safety-net/specs/a/"], workspace="", lane="1", tree=str(root / "tree"),
+                                                      out=str(root / "out.json"), item="t", lookup_only=False, no_cache=False), **kw})
+    rc, s = bc.resolve(ns(), lambda m: None, runner)
+    rc2, s2 = bc.resolve(ns(), lambda m: None, runner)
+    check(s["misses"] == 1 and s2["hits"] == 1 and s2["misses"] == 0 and len(calls) == 1, f"a second gate must reuse the cached base: {s} {s2} {calls}")
+    os.environ["BASE_CACHE_FINGERPRINT_CMD"] = "echo fp2"
+    rc3, s3 = bc.resolve(ns(), lambda m: None, runner)
+    check(s3["misses"] == 1 and len(calls) == 2, "a changed fixture fingerprint must invalidate the cache")
+    gc = e.bindir / "gate_compare.py"
+    for n, v in (("b", {"x::t": "passed"}), ("c", {"x::t": "failed"}), ("br", {"x::t": "passed"}), ("cr", {"x::t": "failed"})):
+        (root / f"{n}.json").write_text(json.dumps(v))
+    (root / "br.json.meta.json").write_text(json.dumps({"source": "cache"}))
+    p = subprocess.run([sys.executable, str(gc), "diff", "--base", str(root / "b.json"), "--cand", str(root / "c.json"), "--base-rerun", str(root / "br.json"),
+                        "--cand-rerun", str(root / "cr.json")], capture_output=True, text=True, env=dict(os.environ, DEBT_A=str(root)))
+    check(p.returncode == 1 and "must be live" in p.stdout, "a cache-sourced base rerun must be refused")
+
+
 SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_proof_and_flake, sc_gate_static_rules,
              sc_gate_spelling_stored_literal_allowed, sc_gate_spelling_ui_copy_rejected_with_help, sc_gate_spelling_new_identifier_rejected,
              sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
@@ -924,4 +971,5 @@ SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_
              sc_recheck_memory_sustained_and_triage, sc_lane_stack_hooks, sc_sweep_sees_current_scenario_and_fixtures, sc_fixture_kit_contract,
              sc_watchdog_one_pass_wires, sc_memguard_never_kills_a_main_process, sc_overseer_report_is_verified,
              sc_install_units_and_deploy_kit, sc_lane_reservations, sc_campaign_driver_core,
-             sc_campaign_throughput, sc_campaign_cleanup_phase, sc_campaign_handoff_chain, sc_campaign_ready_lands_compare_progress]
+             sc_campaign_throughput, sc_campaign_cleanup_phase, sc_campaign_handoff_chain, sc_campaign_ready_lands_compare_progress,
+             sc_campaign_hard_limit_tiers_and_cache]

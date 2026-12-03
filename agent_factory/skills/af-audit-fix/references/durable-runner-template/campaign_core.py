@@ -494,3 +494,45 @@ def stuck_for(fp: str, last_fp, since: float, now: float, limit: float = 7200):
         return fp, now, None
     idle = now - since
     return fp, since, (idle if idle > limit else None)
+
+
+# ---- row 137 (2026-12-03): hard limit for big areas, follow-up chunks, base cache, risk tiers, production-build lanes ----
+LAND_NOW_TURNS = 3
+FU_MAX_FILES, FU_MAX_LINES, FU_CHUNK_WORK_TURNS = 12, 500, 2
+
+
+def hard_limit(turns_used: int, after: int = LAND_NOW_TURNS) -> bool:
+    """An area turn that has already used `after` turns without landing gets the 'land what passes now, queue the rest as follow-up chunks' prompt."""
+    return turns_used >= after
+
+
+def hard_limit_outcome(land_now_turn: bool, status: str) -> str:
+    """After a result: 'split' when a turn that had the land-now prompt still did not land (the driver cuts the remaining scope into follow-up
+    chunks itself), else 'normal'. A failed turn (gate refusal, crash, timeout) counts like progress here."""
+    return "split" if land_now_turn and str(status).lower() in ("progress", "failed") else "normal"
+
+
+def followup_chunks(rows: dict, group_of, max_files: int = FU_MAX_FILES, max_lines: int = FU_MAX_LINES) -> list:
+    """Cut an unlanded diff ({file: changed lines}) into small chunks, scheduled and gated like cleanup chunks. group_of(file) names the feature
+    directory files stay together in; docs/spec-only groups land alone and first; a group over the caps is cut file by file."""
+    groups = {}
+    for f in sorted(rows):
+        groups.setdefault(group_of(f), []).append(f)
+    docs_only = lambda fs: all(f.startswith(("docs/", "e2e/")) for f in fs)
+    ordered = sorted(groups.values(), key=lambda fs: (not docs_only(fs), sum(rows[f] for f in fs)))
+    chunks, cur, lines = [], [], 0
+    for fs in ordered:
+        for f in fs:
+            if cur and (len(cur) >= max_files or lines + rows[f] > max_lines):
+                chunks.append({"files": cur, "lines": lines}); cur, lines = [], 0
+            cur.append(f); lines += rows[f]
+        if docs_only(fs) or lines >= max_lines // 2:
+            chunks.append({"files": cur, "lines": lines}); cur, lines = [], 0
+    if cur:
+        chunks.append({"files": cur, "lines": lines})
+    return [{"n": i + 1, "state": "pending", "work_turns": 0, **c} for i, c in enumerate(chunks)]
+
+
+def chunk_after_turn(work_turns: int, landed: bool, budget: int = FU_CHUNK_WORK_TURNS) -> str:
+    """A follow-up chunk lands, continues, or is ABANDONED (reported, never held) after `budget` work turns."""
+    return "landed" if landed else ("abandoned" if work_turns >= budget else "continue")

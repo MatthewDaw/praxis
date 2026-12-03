@@ -12,6 +12,9 @@ B/C/R are Playwright --reporter=json files, vitest --reporter=json files, or a p
 Rule: a test DIFFERS when it fails on the candidate and does not fail on the base (and is not known-red). A differing test is re-run ONCE
 on both trees (--base-rerun / --cand-rerun hold only those tests): it is a REAL regression only if it fails again on the candidate AND
 passes on the base; if it passes on the candidate it was flaky; if it fails on both it is base-red (recorded with --record-known).
+BASE RESULTS MAY COME FROM THE BASE-RESULT CACHE (campaign.py base-results; --base): a cached full run of the base is the evidence for "this test is not new red".
+The ONE rerun of a differing test is never cached: --base-rerun must come from a LIVE run on the base (a `base-results --no-cache` output or a direct
+Playwright/vitest report); a file whose .meta.json says source != live is refused, and the candidate rerun is live by construction.
 Exit 0: no real regression (pass). Exit 2: differing tests still need their one rerun. Exit 1: real regression(s)."""
 import argparse, json, os, sys, time
 from pathlib import Path
@@ -104,6 +107,14 @@ def main():
     diff = differing(base, cand, kn)
     if a.cmd == "rerun-list":
         print("\n".join(diff)); return 0
+    if a.base_rerun:
+        meta = Path(str(a.base_rerun) + ".meta.json")
+        try:
+            src = json.loads(meta.read_text()).get("source") if meta.exists() else "live"
+        except ValueError:
+            src = "unreadable"
+        if src != "live":
+            print(f"GATE FAIL: --base-rerun {a.base_rerun} was produced from the base-result cache (source {src}); the one rerun of a differing test must be live on the base"); return 1
     bre, cre = load(a.base_rerun), load(a.cand_rerun)
     real, flaky, basered, pending = [], [], [], []
     for t in diff:

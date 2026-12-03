@@ -209,3 +209,32 @@ every cleanup chunk reverted because the BASE was red, two areas reported "progr
   overlap waits and oversized scope. (Doctor templates should define progress the same way.)
 - Owner guidance on centralization is applied so it cannot stall landing: write the missing tests first but only inside the slice, land the
   tests and the centralization that is finished, list the rest.
+
+## Throughput III: cache the base, tier the gates, serve a build, hard-limit big areas (row 137, 2026-12-03)
+
+The first campaign spent most of a gate re-running the SAME base: every cleanup chunk and every area gate ran the safety-net specs on the
+unchanged base, served its own Vite dev server per lane (~2 GB RSS each), and two big areas took 6-7 turns without landing. Four changes,
+all generic (templates in `durable-runner-template/`):
+
+- **Base results are cached** (`base_cache.py`, driver command `base-results`). Results are stored per (integration-branch sha, spec file,
+  spec content, lane fixture fingerprint). A gate asks for the specs it needs; cached ones are returned and ONLY the missing ones run on the
+  base (served on the turn's lane by the helper), then the candidate runs. The key contains the sha and the fixture kit fingerprint, so the
+  integration branch moving or a changed kit is an invalidation by construction (old shas are pruned after 12 h). Hit/miss counts go to the
+  campaign log and `base-cache/stats.jsonl`. `gate_compare.py` still re-runs a differing test ONCE live on both trees: a `--base-rerun`
+  whose `.meta.json` says it came from the cache is refused.
+- **Gates are risk-tiered** (`risk_tier.cjs`, driver command `risk-tier`, recorded per chunk in the cleanup ledger). A chunk whose every
+  branch commit only deletes whole code/test/doc files, de-exports or deletes top-level declarations and imports (no evaluated initializer,
+  no bare import, no `export default`), edits tests/specs/docs and tightens ratchets, with every surviving statement byte-identical, is
+  tier `static-only`: unused-code finder + typecheck + related unit tests + ratchets + a blind verifier, no browser gate. Dead-code chunks
+  batch every proven-unused export of a feature directory (about 400 deleted lines) instead of a handful. Everything else, and every
+  clone/structure/convention chunk, keeps the browser gate (they may group 2-3 small candidates). The final gate runs everything. The
+  driver recomputes the tier at landing and flags a claimed-static chunk the check calls browser.
+- **Lanes serve a production build** (`web-mode.sh`). Build once per served tree sha into a shared cache, serve with `vite preview` on the
+  same port with the same proxy rules; per-lane fallback flag file (`web-dev`), automatic fallback to the dev server when the build fails.
+  Measured: web process ~2.0 GB -> ~0.1 GB RSS, build ~30 s once per sha. Code behind `import.meta.env.DEV` is absent from a build; verify
+  the safety-net page-load specs on a build before making it the default (the default is a control file, not an edit).
+- **Hard limit for big areas** (`hard_limit`, `hard_limit_outcome`, `followup_chunks`, `chunk_after_turn`). An area turn that has already
+  used 3 turns without landing gets a "land what passes now, queue the rest" prompt (rest on a side branch, follow-ups listed as small
+  families). If that turn still does not land, the DRIVER splits the unlanded diff into follow-up chunks (<= 12 files / 500 lines, docs and
+  specs first), each on a fresh branch from the integration branch, scheduled one at a time like cleanup chunks (own lane, only its files
+  held, so cleanup and other areas run beside it), gated small, landed or ABANDONED after 2 turns (reported, never held), recorded in the ledger.
