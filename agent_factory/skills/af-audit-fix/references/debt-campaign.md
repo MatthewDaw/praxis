@@ -7,6 +7,11 @@ paused audit is taken to true completion. First used 2026-12-02 (rows 125-127). 
 (items, prompts, gates) around them. It must not depend on the operator's machine: everything runs as systemd user
 units on the runner host, with linger.
 
+**Superseded as the default way to clean.** A separate debt campaign is now the exception (an inherited repo with years of debt).
+For an audit-and-fix run, cleaning is built into the loop: see [clean-repair.md](clean-repair.md) (clean repairs, the hotspot
+trigger, the continuous cleanup lane `clean_repair.CleanupLane`, which reuses this campaign's chunk machinery, gate comparison and
+throughput rules). The doctor below is the shared one: [doctor-required.md](doctor-required.md).
+
 ## Shape
 
 | Piece | What it does |
@@ -112,7 +117,9 @@ move, ops-notes UNDO line.
 
 Operate: `driver status`; `driver pause <reason>` / `driver resume` (running turns finish); `driver run-item <id> --mode <m>`.
 
-## The doctor: one simple AI fixer (2026-12-02)
+## The doctor: one simple AI fixer (2026-12-02; UPDATED 2026-12-03)
+
+> Authoritative now: [doctor-required.md](doctor-required.md). Since 2026-12-03 the doctor ALWAYS runs at the top tier (no Sonnet default, no escalation ladder), wakes 20 minutes after its previous run ends, may run 90 minutes with 6 GB, asks three questions every run (not running, not as fast as normal, a source of waste found from first principles), and judges by outcomes. The bullets below are the 2026-12-02 history; where they differ, doctor-required.md wins.
 
 A long unattended run gets exactly ONE AI fixer, and its prompt stays short. The hourly "overseer" with a long prompt and
 a catalogue of known stalls was replaced by a doctor with a ~15 line prompt (`durable-runner-template/doctor-prompt.template.md`):

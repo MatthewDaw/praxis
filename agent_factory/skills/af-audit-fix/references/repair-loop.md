@@ -25,6 +25,8 @@ code in `durable-runner-template/pipeline_core.py`; this file explains them. Ver
 | A new feature slice landed code that tsc accepted but the runtime could not load; every stack died | The worker prompt and the gate both run a boot check of the runtime the way the stacks start it (see review-and-verification.md) |
 | Workers wanted migrations and were forbidden; real fixes could not land | Migrations are allowed when additive only (new tables, nullable or defaulted columns), declared in result.json, with a migration test, one migration case in flight at a time; the gate rejects destructive SQL and edits of existing migrations |
 
+| 375 one-case patches, 127 regressions, 21 files edited five or more times, duplication that was conceptual | Clean repair (clean-repair.md): root cause in the shared place with every caller migrated, no new duplication (the gate runs the debt ratchets), a consolidation may exceed the size limit by the lines it deletes, and a file or concept with 3 fixes or a regression is paused and consolidated behind the safety net before more patches land (`hotspot-paused` requeues refunded) |
+
 ## Verify first, verbatim (owner 2026-12-01)
 
 Before a repair goes to the landing gate, the worker replays the RECHECK'S OWN steps in a real browser on the

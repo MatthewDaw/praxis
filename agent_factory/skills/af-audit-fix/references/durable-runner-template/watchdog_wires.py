@@ -307,7 +307,7 @@ def one_pass(root: Path) -> list[str]:
         sctl("restart", f"{prefix}-guard.timer")
         actions.append(f"guard-heartbeat: guard heartbeat {int(min(guard_age, 10 ** 6))} s old, restarted its timer")
     # timer-down
-    for timer in p.cfg.get("timers", ["repair", "guard", "overseer"]):
+    for timer in p.cfg.get("timers", ["repair", "guard", "doctor"]):
         if timer == "repair" and p.paused():
             continue   # the repair timer is stopped on purpose during a deliberate pause (row 123)
         unit = f"{prefix}-{timer}.timer"
@@ -336,7 +336,8 @@ def one_pass(root: Path) -> list[str]:
     # crash-loop, tip-health, no-progress -> overseer
     mem = mem_available_mb()
     limit_until = float(core.rj(sh / "model-limit.json", {}).get("until") or 0)
-    running = sctl("is-active", f"{prefix}-overseer.service").stdout.strip() in ("active", "activating")
+    fixer = p.cfg.get("fixer", "doctor")   # the ONE AI fixer the wires kick: the doctor (default) or the legacy hourly overseer
+    running = sctl("is-active", f"{prefix}-{fixer}.service").stdout.strip() in ("active", "activating")
     last_start = float(state.get("ov_last_start") or 0)
     wants = []
     if disk["pause"]:
@@ -367,14 +368,14 @@ def one_pass(root: Path) -> list[str]:
                 with (sh / "ALERT").open("a") as f:
                     f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {kind} persists: {reason[:300]}\n")
             continue
-        core.wj(sh / "overseer-trigger.json", {"ts": now(), "kind": kind, "reason": reason, "key": key})
-        sctl("reset-failed", f"{prefix}-overseer.service")
-        sctl("start", "--no-block", f"{prefix}-overseer.service")
+        core.wj(sh / f"{fixer}-trigger.json", {"ts": now(), "kind": kind, "reason": reason, "key": key})
+        sctl("reset-failed", f"{prefix}-{fixer}.service")
+        sctl("start", "--no-block", f"{prefix}-{fixer}.service")
         note_kick(state, key)
         state["ov_last_start"] = now()
         if kind == "crash-loop":
             state.setdefault("crash_kicked", {})[crash["fingerprint"]] = now()
-        actions.append(f"{kind}: started the overseer: {reason[:200]}")
+        actions.append(f"{kind}: started the {fixer}: {reason[:200]}")
     core.wj(state_file, state)
     with (sh / "watchdog.log").open("a") as f:
         for a in actions:

@@ -34,8 +34,12 @@ import argparse
 import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import clean_repair  # noqa: E402
 
 DEFAULTS = {
     "run": "audit-run",
@@ -57,6 +61,8 @@ DEFAULTS = {
     "neighbors_per_unit": 1,
     "speed_targets": {},               # {route regex: seconds}: the owner's per-page content-ready targets ({} = none)
     "verify_timing": {"margin": 0.75, "loads": 3},   # a verify-first timing passes at <= margin * target over >= loads
+    # Clean repair (clean_repair.py): consolidation credit for the size limit, the hotspot trigger's thresholds.
+    "clean": {"consolidation": {"bonus_cap": 600, "max_files_cap": 25}, "hotspots": {}, "cleanup": {}},
     "gate": {"max_files": 8, "max_lines": 150, "max_packages": 2,
              "source_re": r"^(apps|packages)/[^/]+/(src|tests)/",
              "forbidden_re": r"(^|/)(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|tsconfig[^/]*\.json|vite\.config\.[cm]?[jt]s|vitest\.config\.[cm]?[jt]s|playwright\.config\.[cm]?[jt]s|\.github/|Dockerfile)",
@@ -192,8 +198,13 @@ PROMPT_FIELDS = {
                         "checker_rules"},
     "handson-turn.md": {"case", "fail_sigs", "last_failure", "wip_refs", "recheck"},
     "review-fix.md": {"worktree", "turn", "files", "owner_rules", "reasons", "evidence", "diff"},
-    "review-rules.md": {"owner_rules"},
-    "worker-rules.md": {"wt", "branch", "budget", "handoff", "owner_rules", "origin", "turn", "max_files", "max_lines", "max_packages"},
+    "review-rules.md": {"owner_rules", "clean_rules"},
+    "worker-rules.md": {"wt", "branch", "budget", "handoff", "owner_rules", "origin", "turn", "max_files", "max_lines", "max_packages",
+                        "clean_rules"},
+    # Clean repair (clean_repair.py): the shared rules block, the hotspot consolidation turn and the continuous cleanup lane's chunk turn.
+    "clean-repair-rules.md": set(),
+    "consolidation-turn.md": {"reason", "wt", "branch", "budget", "turn", "key", "files", "owner_rules", "clean_rules", "safety_net"},
+    "cleanup-chunk.md": {"area", "targets", "wt", "branch", "budget", "turn", "tier", "max_lines", "tier_rules"},
 }
 
 
@@ -204,7 +215,14 @@ def render_prompt(name: str, fields: dict) -> str:
     if extra:
         raise KeyError(f"{name}: undeclared prompt fields {sorted(extra)}")
     text = (Path(__file__).resolve().parent / "prompts" / name).read_text()
+    if "clean_rules" in declared and "clean_rules" not in fields:   # one shared block, never copied into a prompt
+        fields = {**fields, "clean_rules": clean_rules()}
     return re.sub(r"\{(" + "|".join(sorted(declared)) + r")\}", lambda m: str(fields.get(m.group(1), "")), text)
+
+
+def clean_rules() -> str:
+    """The shared clean-repair rules block (prompts/clean-repair-rules.md), pasted into writer, reviewer, consolidation prompts."""
+    return (Path(__file__).resolve().parent / "prompts" / "clean-repair-rules.md").read_text().strip()
 
 
 def checker_rules(speed_targets: dict | None = None) -> str:
@@ -508,8 +526,11 @@ class Pipeline:
         self.decide(case, "recheck-without-change", reasons=[str(why)[:300]])
 
     # ---- the landing gate's mechanical rules -----------------------------------------------------
-    def gate_mechanical(self, files: list[str], added_lines: list[str], result: dict, changed_lines: int) -> list[str]:
-        """Reasons the gate rejects before the reviewer model reads the diff. Empty list = go on to the reviewer."""
+    def gate_mechanical(self, files: list[str], added_lines: list[str], result: dict, changed_lines: int,
+                        added: int | None = None, deleted: int = 0) -> list[str]:
+        """Reasons the gate rejects before the reviewer model reads the diff. Empty list = go on to the reviewer.
+        With added/deleted line counts the size limit is the CLEAN-REPAIR one: a repair that declares a true consolidation may
+        exceed it by the lines it deletes (clean_repair.size_limit); without them the plain limit applies."""
         g = self.cfg["gate"]
         reasons = []
         product = [f for f in files if not re.search(g["test_re"], f)]
@@ -518,8 +539,12 @@ class Pipeline:
             reasons.append("test-only change without a no_change_proof: a test cannot repair a product failure")
         if product and not tests:
             reasons.append("product change without an added or updated regression test")
-        if len(files) > g["max_files"] or changed_lines > g["max_lines"]:
-            reasons.append(f"scope: {len(files)} files / {changed_lines} lines (limit {g['max_files']} / {g['max_lines']})")
+        if added is None:
+            if len(files) > g["max_files"] or changed_lines > g["max_lines"]:
+                reasons.append(f"scope: {len(files)} files / {changed_lines} lines (limit {g['max_files']} / {g['max_lines']})")
+        else:
+            reasons += clean_repair.size_limit(g["max_lines"], g["max_files"], added, deleted, len(files), result,
+                                               self.cfg["clean"]["consolidation"])["reasons"]
         bad = [f for f in files if re.search(g["forbidden_re"], f) or not re.search(g["source_re"], f)]
         if bad:
             reasons.append("scope: files outside the repairable source tree: " + ", ".join(bad[:5]))
@@ -530,6 +555,19 @@ class Pipeline:
         if weak:
             reasons.append("test weakening: " + weak[0][:120])
         return reasons
+
+    # ---- hotspots (clean repair, clean_repair.Hotspots) --------------------------------------------
+    def hotspots(self) -> "clean_repair.Hotspots":
+        return clean_repair.Hotspots(self.sh, self.cfg["clean"].get("hotspots"))
+
+    def note_regression(self, case: str) -> list[dict]:
+        """A case that passed (or a sweep neighbor) fails now: count a regression against the files and concept of the fixes that
+        landed in its unit. May pause a hotspot and queue a consolidation item (returned)."""
+        lease = self.lease(case)
+        files = lease.get("landed_files") or self.recheck()["cases"].get(case, {}).get("landed_files") or []
+        if not files:
+            return []
+        return self.hotspots().record("regression", case, files, lease.get("concept"))
 
     # ---- hands-on repairs -------------------------------------------------------------------------
     def heartbeat_age(self, case: str, t: float | None = None, lease: dict | None = None) -> float:
@@ -909,6 +947,8 @@ class Pipeline:
             # a failing check with no lease (a sweep neighbor): a suspected regression of its unit's landed repairs.
             # Converge rules (no cap, verify first, the same failure twice -> hands-on); the run cannot close over it.
             lease.update(regression=True, converge=True, attempts=0, regression_ts=now())
+            self.save_lease(case, lease)
+            self.note_regression(case)
             tracked = rj(self.tracked, {})
             tracked["cases"] = sorted(set(tracked.get("cases") or []) | {case})
             wj(self.tracked, tracked)
@@ -920,6 +960,7 @@ class Pipeline:
             # row 132: passed once, fails now -> never just re-fixed: hands-on (strong model) with its history
             lease.update(regression=True, regression_ts=now(), regression_prior=str(prior)[:200])
             self.save_lease(case, lease)
+            self.note_regression(case)
             self.escalate_hands_on(case, f"REGRESSION: it passed before ({str(prior)[:120]}) and fails now; find the change that broke it "
                                          "(git log / bisect over what landed since that pass) and fix the shared cause")
             lease = self.lease(case)
@@ -1200,7 +1241,20 @@ class Pipeline:
         for case, why in self.unclean_cases().items():
             groups.setdefault(why, []).append(case)
         out += [f"{why} ({len(v)}): {', '.join(v[:8])}" for why, v in sorted(groups.items())]
+        out += self.debt_blockers()
         return out
+
+    def debt_blockers(self) -> list[str]:
+        """Clean repair: when Phase 0 baselined the debt ratchets (shared/debt-phase0.json) the run closes only on a close report
+        (`debt_guard.py close`, shared/debt-close.json) that shows no metric worse than at Phase 0."""
+        if not (self.sh / "debt-phase0.json").exists():
+            return []
+        rep = rj(self.sh / "debt-close.json", None)
+        if not rep:
+            return ["debt ratchets: no close report yet (run `debt_guard.py close --root <root>`); the close needs them not to have regressed since Phase 0"]
+        if not rep.get("ok"):
+            return ["debt ratchets regressed since Phase 0: " + "; ".join((rep.get("regressions") or [rep.get("reason") or "unknown"])[:6])]
+        return []
 
     def complete_check(self, stop_hook=None) -> bool:
         """Write run-complete.json and stop the repair timer ONLY when completion_blockers() is empty. A done pass that is
@@ -1293,6 +1347,12 @@ class Pipeline:
         out += ["", "## Verification guard (must be empty at completion)", ""] + (
             [f"- {why}: {n}" for why, n in sorted(counts.items())] or ["- none: every case passed in the browser, is an owner decision, "
                                                                         "or closed with browser or replay evidence"])
+        dc = rj(self.sh / "debt-close.json", None)
+        if dc and dc.get("rows"):
+            out += ["", "## Debt metrics (Phase 0 vs close; lower is better)", "", "| metric | before | after | change |", "|---|---|---|---|"]
+            out += [f"| {r['metric']} | {r['before']} | {r['after']} | {r['delta'] if r['delta'] is not None else 'n/a'} |" for r in dc["rows"]]
+            hs = self.hotspots().report()
+            out += ["", f"Hotspots still paused for consolidation: {', '.join(hs['paused']) or 'none'}."]
         out += ["", "## How to review", "", "Every decision is a line in shared/decisions.jsonl; every pipeline change is an ops-notes line with its undo."]
         return "\n".join(out) + "\n"
 

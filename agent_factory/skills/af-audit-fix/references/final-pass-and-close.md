@@ -18,6 +18,12 @@ owner question, and nothing is live. Code: `pipeline_core.py` (`start_sweep`, `r
 | The run reopened after "complete" because cases were capped, not settled | Convergence rule (repair-loop.md): settle by pass, close, or owner question; never by cap |
 | The run closed over 306 unsettled cases: could-not-reproduce closures with no browser pass (24 had FAILED their last browser check), split-off parts and features settled with no browser check, exhausted, still failing and unverifiable cases (row 121) | Verification guard: `unclean_cases()` lists every case not settled by a browser pass, an owner decision or verbatim-replay evidence; `completion_blockers()` includes them; `complete_check()` on a done pass calls `reopen_unclean()` (cases back to the next sweep with final_pass+converge leases; `guard.reopen_max` reopens, then hands-on). A split-off part is covered only by a parent pass on a build frozen after its fix landed, and is checked on its parent's current scenario judged on its own item |
 
+## Debt ratchets at the close (clean repair)
+
+When Phase 0 baselined the debt ratchets, `completion_blockers()` also requires `shared/debt-close.json` (written by
+`debt_guard.py close --root R`) to show no metric worse than at Phase 0, and `FINAL-SUMMARY.md` reports the debt metrics before and
+after plus any hotspot still paused. Run `close` once the last sweep is frozen; a regression is fixed by a consolidation item, not waived.
+
 ## Rounds in one picture
 
 ```

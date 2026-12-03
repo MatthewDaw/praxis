@@ -55,6 +55,22 @@ bundle list into the readiness record.
    a model smoke turn run exactly the way units run it (catches expired logins and first-run dialogs), Praxis
    reachable, replay-test green.
 
+## Debt guards, safety net, lockfile (clean repair; see clean-repair.md)
+
+Phase 0 also prepares what lets cleaning happen inside the repair loop instead of in a later refactor pass:
+
+- Debt guards: `debt.json` (`debt.example.json`) with ratchets for duplication, complexity, file length, function length, type
+  escapes, dead code and restricted imports. `python3 bin/debt_guard.py --root R init` baselines them in the repo and freezes
+  `shared/debt-phase0.json`; `check` must be green on the unchanged tree. Set `gate.json` `debt` (on by default once `debt.json`
+  has metrics or a `check_cmd`).
+- Safety net: `safety_net_gen.py --scenarios results.json --out <repo>/e2e/safety-net --init` writes page-load specs from the audit
+  scenarios that passed (failed ones `fixme`); record baselines on the base; hand-write flow specs for the core flows; set
+  `gate.json` `safety_net.cmd`.
+- The fixture kit lives IN the repo (provisioners and probes), so worktrees and lanes provision from the served tree's own kit.
+- Lockfile sanity: `python3 bin/debt_guard.py --root R lockfile` (`npm ci` works); fix the failing entry, never a whole-lock rewrite.
+- Lanes serve the production build, started the way production starts it (a boot check then means something), never a dev server.
+- The doctor: `install-units.sh` installs it with the units (doctor-required.md).
+
 ## The readiness record (Praxis gate)
 
 `durable-runner-template/fixture_kit.py` produces it from `<root>/fixtures.json` (see `fixtures.example.json`):

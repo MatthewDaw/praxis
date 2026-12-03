@@ -1,0 +1,13 @@
+// Hand-written FLOW spec (rename to specs/<area>/flows/<flow>.spec.ts). The generated page-load specs only open pages; a
+// consolidation that changes a flow (submit, status change, retry/cancel, a permission decision) needs one of these, written from
+// the audit scenario's steps and expected text, run on the unchanged base first (it must pass, or be test.fixme where the case is
+// known broken) and again after the change.
+import { expect } from "@playwright/test";
+import { test } from "../../../support/fixtures";
+
+test("REG-01: a registrant submits the form and sees the outcome", async ({ page, visit }) => {
+  await visit({ case_id: "REG-01", area: "registration", role: "member", route: "/register" });
+  await page.getByLabel("Name").fill("Safety Net");
+  await page.getByRole("button", { name: "Submit" }).click();
+  await expect(page.getByRole("status")).toContainText("registration went through");
+});

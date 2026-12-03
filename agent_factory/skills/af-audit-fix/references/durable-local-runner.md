@@ -118,7 +118,10 @@ the browser checker command), never a new gate or recheck runner.
    --origin <url> --out readiness.json` and `af_audit_fix record-readiness --input readiness.json`.
 7. Writers commit one commit per candidate on the work branch with the trailer `Audit-Case: <case>` and report
    `commit` and `changed_files` in result.json; `pipeline_core.on_writer_result` writes the candidate the gate reads.
-8. `bin/install-units.sh ...` renders and enables the units; the repair wake starts `<prefix>-gate@1` and
+8. `bin/install-units.sh ...` renders and enables the units, INCLUDING the doctor (`doctor.json` from `doctor.example.json`, its
+   prompt, `<prefix>-doctor.timer`; `NO_DOCTOR=1` is the only opt-out; doctor-required.md). Also copy `debt.example.json` to
+   `<root>/debt.json` (debt guards; `debt_guard.py init` in Phase 0), set `gate.json` `safety_net.cmd`, and `pipeline.json`
+   `clean` (consolidation credit, hotspot thresholds, cleanup lane) if the defaults do not fit (clean-repair.md); the repair wake starts `<prefix>-gate@1` and
    `<prefix>-gate@2` (`systemctl --user start --no-block`); the recheck timer runs `recheck_runner.py tick`.
 
 ## The landing gate (`landing_gate.py`)

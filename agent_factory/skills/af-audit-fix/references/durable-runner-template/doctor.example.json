@@ -1,0 +1,11 @@
+{
+  "_why": "Doctor configuration (doctor_kit.py renders doctor-prompt.template.md from it). Copy to <root>/doctor.json and edit. Nothing here names a project: set the values for yours.",
+  "project": "my-site audit",
+  "goal": "(1) finish any cleanup campaign in flight; (2) take the audit to TRUE completion (strict guard), as fast as possible.",
+  "spec_files": "shared/lessons.md (read the relevant entries), owner-rules.md",
+  "status_commands": "`python3 $A/bin/pipeline_core.py --root $A status`, the tails of `shared/overnight.log` and `shared/watchdog.log`, `git -C repo.git log --oneline -20 <landing branch>`",
+  "protected_services": "services of other projects, the Praxis API",
+  "never_extra": "",
+  "extra_questions": "",
+  "doctor_dir": "doctor"
+}

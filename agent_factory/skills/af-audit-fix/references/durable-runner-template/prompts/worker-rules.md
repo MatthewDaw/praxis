@@ -49,7 +49,9 @@ OWNER RULES (binding; behavior they grant is correct, an expectation that contra
    product-choice claim {"question": "<the exact choice>", "options": [...], "recommendation": "<what you would ship
    and why>"}. Only such a claim reaches the owner; a bare question, or a decision asked for without a recommendation,
    sends the case to a hands-on repair instead.
-9. Edit only with the edit tools (each file is claimed for your case); never git commit/reset/stash/rebase in a
+9. CLEAN REPAIR (binding; the gate runs the debt ratchets and the reviewer checks centralization):
+{clean_rules}
+10. Edit only with the edit tools (each file is claimed for your case); never git commit/reset/stash/rebase in a
    shared tree; never touch another case's files.
 
 Write {turn}/result.json: {"summary", "changed_files", "tests": [{"command", "passed", "output_tail"}],

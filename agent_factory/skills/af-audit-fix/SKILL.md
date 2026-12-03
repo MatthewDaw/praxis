@@ -24,13 +24,24 @@ VERIFY external signals → FINISH. Do not place authored check lists on tickets
 
 | Phase | Reference | Gate to the next phase |
 |---|---|---|
-| 0. Harness and reusable fixtures | [phase0-harness-and-fixtures.md](references/phase0-harness-and-fixtures.md) | `init --require-readiness`, then `record-readiness` passes; `host-preflight.sh` all PASS |
+| 0. Harness, fixtures and debt guards | [phase0-harness-and-fixtures.md](references/phase0-harness-and-fixtures.md) | `init --require-readiness`, then `record-readiness` passes; `host-preflight.sh` all PASS; debt guards baselined (`debt_guard.py init`), safety net generated and green on the base, fixture kit in the repo, `npm ci` works |
 | 1. Discovery (smoke pass, full audit) | [discovery.md](references/discovery.md) and the sections below | every original has a verdict; the balancer enters repair-only mode |
-| 2. Repair loop | [repair-loop.md](references/repair-loop.md) | queue drained or every case settled |
+| 2. Clean repair loop (repairs + hotspot consolidation + the cleanup lane, in parallel) | [repair-loop.md](references/repair-loop.md), [clean-repair.md](references/clean-repair.md) | queue drained or every case settled; no hotspot left paused |
 | 3. Review and verification | [review-and-verification.md](references/review-and-verification.md) | every landed repair verified in a browser |
-| 4. Final pass in rounds, close | [final-pass-and-close.md](references/final-pass-and-close.md) | `completion_blockers()` empty; ledger `advance` with `open_work: []` |
+| 4. Final pass in rounds, close | [final-pass-and-close.md](references/final-pass-and-close.md) | `completion_blockers()` empty (including: no debt ratchet worse than at Phase 0); ledger `advance` with `open_work: []` |
 
-Repair and verification start as soon as discovery finds the first failure and run in parallel with it. Rules
+Repair and verification start as soon as discovery finds the first failure and run in parallel with it.
+
+**Cleaning is part of the work (clean repair; details in [clean-repair.md](references/clean-repair.md)).** There is no separate
+refactor pass afterwards. Phase 0 baselines the debt ratchets and builds a safety net. Every repair fixes the root cause in the
+shared place, consolidates duplicated logic and migrates all callers (never patches one copy), reuses shared modules, and adds no
+duplication: the landing gate runs the debt ratchets and rejects increases, the reviewer checks centralization, and a declared
+consolidation may exceed the patch-size limit by the lines it deletes. A file or concept that collects repeated fixes or a
+regression is paused and gets a consolidation item behind the safety net before more patches land there. One low-priority lane
+does small risk-tiered cleanup chunks while repairs run, and the close requires no ratchet worse than at Phase 0. Writers,
+reviewers and chunks default to Sonnet or Codex; the top tier only for hard cases (and always for the doctor).
+
+Rules
 that hold everywhere: could not reproduce = passed ONLY with verbatim-replay or browser evidence (a writer that ran
 out of time or gave up is a spent attempt, never a pass); two test-only failures or the same failure twice go to a
 hands-on repair, never a silent cap, and only an explicit product-choice claim with a recommendation reaches the
@@ -51,9 +62,18 @@ looping agent session, and never under tmux, nohup or a subagent; that is the sl
 overnight campaign that must finish (for example a technical-debt cleanup) and then resume a paused audit, use the
 campaign driver pattern in `references/debt-campaign.md` (`campaign_core.py`: lessons ledger, failure signatures,
 Sonnet by default with Opus only by escalation, derived phases, hand-off by heartbeat; throughput: concurrency by memory,
-lanes as one pool, disk hold 22 / floor 18 GB, `media_dedupe.py`). Every pipeline
+lanes as one pool, disk hold 22 / floor 18 GB, `media_dedupe.py`). The doctor is installed with
+the units (`install-units.sh`), together with `debt.json` (debt guards) and `gate.json safety_net`. Every pipeline
 change is installed by `deploy-kit.sh <staging> <root>`: replay-test on the staging copy (every reusable piece runs
 there against a fake project), a verified backup and an ops-notes undo line.
+
+## Doctor (required for every unattended run)
+
+Every unattended run installs and enables the doctor by default: one top-tier AI fixer that asks three questions every run (is it
+not running, is it not running as fast as it normally does, is there a clear source of waste, found from first principles and not
+from a checklist), judges by outcomes (landed shas, metric deltas, state changes) never activity, and builds the fix itself within
+hard safety limits. `install-units.sh` installs it with the runner (opt out only with `NO_DOCTOR=1`); a run without the audit
+runner uses `doctor_kit.py install --enable`. Full rules, limits and install steps: [doctor-required.md](references/doctor-required.md).
 
 ## Prepare and audit
 

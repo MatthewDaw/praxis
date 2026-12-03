@@ -1,5 +1,6 @@
 #!/bin/bash
 # Render systemd/PREFIX-*.{service,timer} into ~/.config/systemd/user and enable the timers.
+# Installs the doctor too (see doctor_kit.py) unless NO_DOCTOR=1.
 # Usage: install-units.sh ROOT PREFIX REPAIR_CMD LANE_CMD BOOT_CMD MODEL_ENV_FILE
 # Needs: systemd as WSL init ([boot] systemd=true in /etc/wsl.conf) and `loginctl enable-linger $USER`.
 set -euo pipefail
@@ -11,7 +12,11 @@ for f in "$SRC"/PREFIX-*; do
   sed -e "s#@ROOT@#$ROOT#g" -e "s#@PREFIX@#$PREFIX#g" -e "s#@REPAIR_CMD@#$REPAIR_CMD#g" -e "s#@LANE_CMD@#$LANE_CMD#g" \
       -e "s#@BOOT_CMD@#$BOOT_CMD#g" -e "s#@MODEL_ENV_FILE@#$MODEL_ENV_FILE#g" "$f" > "$out"
 done
+# The doctor is part of every unattended run: its script, rendered prompt and doctor.json land in ROOT/doctor, its timer is
+# enabled below. NO_DOCTOR=1 skips it (a deliberate, visible opt-out; the run then has no AI fixer).
+if [ "${NO_DOCTOR:-0}" != 1 ]; then python3 "$(dirname "$SRC")/doctor_kit.py" install --root "$ROOT" --prefix "$PREFIX"
+else rm -f "$DST/$PREFIX-doctor.service" "$DST/$PREFIX-doctor.timer"; echo "WARNING: NO_DOCTOR=1, this run has no doctor"; fi
 systemctl --user daemon-reload
-for t in watchdog guard repair recheck overseer; do systemctl --user enable --now "$PREFIX-$t.timer"; done
+for t in watchdog guard repair recheck overseer $([ "${NO_DOCTOR:-0}" = 1 ] || echo doctor); do systemctl --user enable --now "$PREFIX-$t.timer"; done
 systemctl --user enable "$PREFIX-boot.service"
 loginctl show-user "$USER" -p Linger | grep -q yes || echo "WARNING: run 'loginctl enable-linger $USER' or the units stop with the last session"

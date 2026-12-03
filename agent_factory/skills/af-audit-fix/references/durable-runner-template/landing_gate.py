@@ -46,6 +46,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import pipeline_core as core  # noqa: E402
+import clean_repair  # noqa: E402
+import debt_guard  # noqa: E402
 
 GATE_DEFAULTS = {
     "repo": "repo.git",                    # git repository (bare or not) holding both branches, relative to root
@@ -74,6 +76,11 @@ GATE_DEFAULTS = {
     "slot_yield_s": 45,                     # slot 2+ leaves new work to an idle slot 1 this long (or slot 1 starves)
     "shared_package_re": r"^packages/",     # library packages: never checked beside another slot's case
     "declared_files_only": True,
+    # Clean repair: the debt ratchets and the safety net as gate steps (a step with no command is off). `debt` comes from
+    # <root>/debt.json (debt_guard.py): metrics are compared to the landing tip's, or check_cmd's NEW failure lines are. The safety
+    # net runs only for a consolidation item (a hotspot's work item) and compares to the base by new failures only.
+    "debt": {"enabled": True, "skip_re": r"\.(test|spec)\.[cm]?[jt]sx?$|\.md$|/tests?/|/__tests__/"},
+    "safety_net": {"cmd": "", "path": "."},
     "migrations": {"path_re": "", "sql_re": "", "test_re": r"migrat|schema"},
     "limit_re": r"usage limit|hit your limit|limit reached|rate.?limit|too many requests|\b429\b|\b529\b|quota",
     "loop_s": 6000,
@@ -365,16 +372,22 @@ class Gate:
             return ["empty commit"]
         patch = self.patch(sha)
         lines = list(self.patch_lines(patch))
-        reasons = self.p.gate_mechanical(paths, [t for _, s, t, _ in lines if s == "+"], cand, facts["changed_lines"])
+        added, deleted = clean_repair.numstat(self.git("show", "--format=", "--numstat", sha).stdout.splitlines())
+        facts.update(added_lines=added, deleted_lines=deleted)
+        reasons = self.p.gate_mechanical(paths, [t for _, s, t, _ in lines if s == "+"], cand, facts["changed_lines"], added, deleted)
+        reasons += self.clean_repair_reasons(case, cand, sha, files, facts)
         sanctioned = [(str(x.get("file")), str(x.get("match"))) for x in hand.get("owner_outdated_assertions") or []
                       if isinstance(x, dict) and x.get("match")]
+        gone = [f for st, f in files if st == "D"]
         for f, sign, text, _ in lines:
             if sign == "-" and self.is_test(f) and ASSERT.search(text):
+                if clean_repair.removed_with_copy(f, cand, gone):
+                    continue   # the test of a copy this consolidation removed leaves with it
                 if any(f == sf and m in text for sf, m in sanctioned):
                     facts.setdefault("owner_sanctioned_assertion_updates", []).append(f"{f}: {text.strip()[:90]}")
                 else:
                     reasons.append(f"test weakening: assertion line removed in {f}: {text.strip()[:90]}")
-        if any(st == "D" and self.is_test(f) for st, f in files):
+        if any(st == "D" and self.is_test(f) and not clean_repair.removed_with_copy(f, cand, gone) for st, f in files):
             reasons.append("test weakening: a test file was deleted")
         reasons += self.spelling(lines)
         facts["added_test_titles"] = [m.group(1) or m.group(2) for f, s, t, _ in lines if s == "+" and self.is_test(f)
@@ -393,6 +406,21 @@ class Gate:
             if why:
                 reasons.append("verify-first: " + why)
         return sorted(set(reasons))
+
+    # ---- clean repair: hotspot pause, consolidation declaration ----------------------------------
+    def clean_repair_reasons(self, case: str, cand: dict, sha: str, files, facts: dict) -> list[str]:
+        paths = [f for _, f in files]
+        item = cand.get("consolidation_item")
+        out = clean_repair.consolidation_reasons(
+            cand, paths, [f for st, f in files if st == "D"], lambda f: self.git("cat-file", "-e", f"{sha}:{f}").returncode == 0)
+        facts["consolidation"] = clean_repair.declared_consolidation(cand)
+        facts["consolidation_item"] = item
+        if item and not facts["consolidation"]:
+            out.append("consolidation item: the result must declare `consolidation` (concept, copies removed or callers migrated)")
+        hit = self.p.hotspots().paused_for(paths, (self.p.lease(case) or {}).get("concept"), item=item)
+        if hit:
+            out.insert(0, f"hotspot-paused: {hit['key']} is paused for consolidation ({hit['item']}); no patch lands there until it settles")
+        return out
 
     def migration_reasons(self, files, sha, cand, hand) -> list[str]:
         mc = self.cfg["migrations"]
@@ -655,7 +683,76 @@ class Gate:
             if new or new_err:
                 reasons.append(f"package tests: {len(new) + len(new_err)} test(s) in {pkg['name']} fail with this change "
                                "and pass on the landing tip: " + "; ".join([k[:120] for k in new[:4]] + new_err[:2]))
+        if not reasons:
+            reasons += self.debt_reasons(sha, files, facts)
+        if not reasons and facts.get("consolidation_item") and self.cfg["safety_net"].get("cmd"):
+            reasons += self.safety_net_reasons(sha, files, facts)
         return reasons, "ok"
+
+    # ---- clean repair gate steps: debt ratchets, safety net ---------------------------------------
+    def compare_run(self, cmd: str, path: str, files, sha: str, key: str) -> tuple[int, str, int, str]:
+        """cmd on the candidate; when it fails, also on the base (the same files at the landing tip), the base result cached per
+        base sha in gate-tmp so the unchanged base is measured once however many candidates compare against it."""
+        pkg = {"path": path}
+        rc, out = self.run_check(pkg, cmd)
+        if rc in self.cfg["infra_rc"]:
+            raise Infra(f"{key} did not finish (rc {rc})")
+        if rc == 0:
+            return rc, out, 0, ""
+        cache = self.tmp / f"base-{self.base[:12]}-{key}.json"
+        hit = core.rj(cache, None)
+        if hit is None:
+            self.set_files(files, self.base)
+            try:
+                brc, bout = self.run_check(pkg, cmd)
+            finally:
+                self.set_files(files, sha)
+            if brc in self.cfg["infra_rc"]:
+                raise Infra(f"{key} on the base did not finish (rc {brc})")
+            hit = {"rc": brc, "out": bout[-20000:]}
+            self.tmp.mkdir(parents=True, exist_ok=True)
+            core.wj(cache, hit)
+        return rc, out, int(hit["rc"]), str(hit["out"])
+
+    def debt_reasons(self, sha: str, files, facts: dict) -> list[str]:
+        """The debt ratchets: any metric worse than the landing tip's rejects the repair (no new duplication, complexity, file or
+        function length, type escapes, dead code, restricted imports). Pure test/doc changes skip it."""
+        dc = self.cfg["debt"]
+        if not dc.get("enabled"):
+            return []
+        cfg = debt_guard.config(self.root)
+        if not (cfg.get("check_cmd") or cfg.get("metrics")):
+            return []
+        skip = re.compile(dc["skip_re"])
+        if all(skip.search(f) for _, f in files):
+            facts["debt"] = "skipped (tests/docs only)"
+            return []
+        if cfg.get("check_cmd"):
+            rc, out, brc, bout = self.compare_run(cfg["check_cmd"], cfg["path"], files, sha, "debt-check")
+            fresh = debt_guard.new_failure_lines(brc, bout, rc, out)
+            facts["debt"] = "passed" if not fresh else "FAILED"
+            return [f"debt ratchet: {l[:200]}" for l in fresh[:3]] if fresh else []
+        cache = self.tmp / f"base-{self.base[:12]}-debt-metrics.json"
+        base = core.rj(cache, None)
+        if base is None:
+            self.set_files(files, self.base)
+            try:
+                base = debt_guard.measure(cfg, self.wt, self.cfg["check_prefix"])
+            finally:
+                self.set_files(files, sha)
+            self.tmp.mkdir(parents=True, exist_ok=True)
+            core.wj(cache, base)
+        cand = debt_guard.measure(cfg, self.wt, self.cfg["check_prefix"])
+        bad = debt_guard.regressions(base, cand, cfg.get("slack"))
+        facts["debt"] = {"base": base, "candidate": cand}
+        return [f"debt ratchet increased (no new duplication or debt; consolidate instead): {b}" for b in bad]
+
+    def safety_net_reasons(self, sha: str, files, facts: dict) -> list[str]:
+        sn = self.cfg["safety_net"]
+        rc, out, brc, bout = self.compare_run(sn["cmd"], sn.get("path", "."), files, sha, "safety-net")
+        fresh = debt_guard.new_failure_lines(brc, bout, rc, out)
+        facts["safety_net"] = "passed" if not fresh else "FAILED"
+        return [f"safety net: {l[:200]}" for l in fresh[:3]]
 
     # ---- 4. reviewer and review-fix ---------------------------------------------------------------
     def owner_rules(self) -> str:
@@ -843,6 +940,15 @@ class Gate:
         facts: dict = {}
         reasons = self.static_reasons(case, cand, hand, sha, facts)
         status = "ok"
+        if reasons and reasons[0].startswith("hotspot-paused"):
+            # not the writer's fault: wait for the consolidation item, then re-run on top of it (attempt not charged)
+            self.clean()
+            self.archive(case)
+            lease = self.p.lease(case)
+            lease.update(state="new", paused_for=reasons[0][:200], next_run_after_hotspot=True,
+                         last_note="paused for a hotspot consolidation; re-run on top of it (attempt refunded)")
+            self.p.save_lease(case, lease)
+            return self.decide(case, "requeued", reasons[:1] + ["attempt not charged"], cand, facts)
         product = [f for f in facts.get("files") or [] if not self.is_test(f)]
         if not reasons and not product:
             return self.no_change(case, cand, hand, sha, facts)
@@ -929,15 +1035,28 @@ class Gate:
                                                      "gated again, nothing charged"], cand, facts)
         self.archive(case)
         lease = self.p.lease(case)
-        lease.update(state="landed", landed=core.now(), landing_tip=tip)
+        lease.update(state="landed", landed=core.now(), landing_tip=tip, landed_files=facts.get("files") or [])
         self.p.save_lease(case, lease)
-        entry = {"state": "landed", "landed_ts": core.now(), "landing_tip": tip, "work_commit": sha}
+        self.track_hotspots(case, cand, lease, facts, tip)
+        entry = {"state": "landed", "landed_ts": core.now(), "landing_tip": tip, "work_commit": sha,
+                 "landed_files": facts.get("files") or []}
         if hand.get("parent"):
             entry.update(state="covered-by-parent", parent=hand["parent"])
         self.p.set_recheck(case, **entry)
         notes = ["all gates passed"] + (["after one review-fix pass"] if rf else []) + \
             ([f"pre-existing red tests excluded: {facts['preexisting_failures']}"] if any((facts.get("preexisting_failures") or {}).values()) else [])
         return self.decide(case, "landed-after-review-fix" if rf else "landed", notes, cand, facts, tip)
+
+    def track_hotspots(self, case: str, cand: dict, lease: dict, facts: dict, tip: str) -> None:
+        """A landed fix counts against its files and concept; a landed consolidation item settles its key. Crossing a threshold
+        pauses the key and queues a consolidation item (clean_repair.Hotspots)."""
+        hs = self.p.hotspots()
+        if cand.get("consolidation_item"):
+            hs.settle(cand["consolidation_item"], tip, [x for x in cand.get("left_duplicated") or []])
+            self.log(f"{case}: consolidation item {cand['consolidation_item']} landed; hotspot settled")
+            return
+        for item in hs.record("fix", case, facts.get("files") or [], lease.get("concept")):
+            self.log(f"{case}: HOTSPOT {item['key']} paused, consolidation item {item['id']} queued: {item['reason']}")
 
     def no_change(self, case: str, cand: dict, hand: dict, sha: str, facts: dict) -> str:
         """A test-only commit with a no_change_proof: its tests must pass on the landing tip (else the defect reproduces).

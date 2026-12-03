@@ -68,6 +68,9 @@ the doctor). When one engine's credits run low, move only the turns that make se
 and `shared/engine.json` ([example](durable-runner-template/engine.example.json)) names
 the engine per role. Missing or unreadable file means Claude everywhere.
 
+- **Model policy.** Writers, reviewers, checkers and cleanup chunks default to Sonnet (Codex at medium effort); the top tier
+  (Opus, Codex at high effort) only for hard cases: the same failure signature twice, a regression, hands-on and convergence
+  turns. The doctor ALWAYS runs at the top tier (`doctor` role; doctor-required.md).
 - **Claude path is unchanged.** A launcher keeps building its `claude -p ...` command; for a
   Codex role it only puts `engine.py run --role R --engine codex --` in front of it (`engine.wrap`).
   The wrapper reads the prompt on stdin and prints Claude-compatible `stream-json` (a `system`

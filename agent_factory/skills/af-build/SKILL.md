@@ -1358,6 +1358,16 @@ any other — external signal, recorded on the ticket, fail-closed.
   no panel-ran episode, surface remediation); never skip the panel silently — every skip records a reason
   as a Praxis episode.
 
+## Doctor (required for every unattended run)
+
+An unattended build installs and enables the doctor by default: one top-tier AI fixer, woken 20 minutes after its previous run ends,
+that asks every run (1) is it not running, (2) is it not running as fast as it normally does, (3) is there a clear source of waste
+(found from first principles, not from a checklist), judges by outcomes (tickets finished, validations passed, commits landed), never
+by workers merely running, and builds the fix itself within hard limits. `af-runtime-setup.py --start` is followed by
+`python3 agent_factory/skills/af-audit-fix/references/durable-runner-template/doctor_kit.py install --root ~/.praxis/runtimes/<project>
+--prefix praxis-af-<project> --enable` (af-build-remote-job does this as part of launch); set `doctor.json` `status_commands` to
+`af-runtime observe`. Authoritative text, limits and install steps: `../af-audit-fix/references/doctor-required.md`.
+
 ## Efficient unattended workflow
 
 For the owner's unattended builds set `AF_DEPENDENCIES_ADVISORY=1` and `AF_FAST_VERIFY=1`. Dependency-ready tickets start first, then resource-admitted open work may fill spare slots even when prerequisites are blocked. This does not authorize missing interfaces, fabricated behavior, or green checks over unimplemented requirements. Codex runs one direct worker per ticket, including single-ticket frontiers; the driver schedules and integrates them. No polling coordinator is needed. Parallelism remains bounded by free memory and CPU admission.

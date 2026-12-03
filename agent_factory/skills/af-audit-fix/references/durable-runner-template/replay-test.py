@@ -744,6 +744,9 @@ SCENARIOS = [sc_reverify_stale_held, sc_convergence_stop, sc_attempt_caps, sc_ca
 # The reusable gate, recheck runner, lane stack, fixture kit and supervision scripts, each against a fake project.
 _kit = load(HERE, "replay_kit_scenarios")
 SCENARIOS += _kit.SCENARIOS
+# Clean repair (debt ratchets, consolidation credit, hotspot trigger, cleanup lane) and the doctor every unattended run gets.
+_clean = load(HERE, "replay_clean_scenarios")
+SCENARIOS += _clean.SCENARIOS
 
 
 def main() -> int:

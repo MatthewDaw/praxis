@@ -45,15 +45,18 @@ browser verification (rechecks and the final pass). The faster design below is t
 
 Implemented by `durable-runner-template/landing_gate.py` (configured by `gate.json`; see durable-local-runner.md).
 
-1. Static: scope (files, lines, packages, allowed paths), product + test present (test-only only with a
+1. Static: scope (files, lines, packages, allowed paths; the line limit grows by the deleted lines of a declared consolidation; a paused hotspot requeues the case uncharged), product + test present (test-only only with a
    `no_change_proof`), no weakening patterns, owner-sanctioned assertion edits only, spelling and copy rules.
    A product change without `recheck_evidence` that matches the handoff's failing result (role, viewport, steps,
    expected text) is refused here (`Pipeline.verify_first`, called by the gate's `static_reasons`), before any test
    runs. Files the writer did not declare in `changed_files` are refused (another case's work swept in).
 2. Regression proof: product change reverted, at least one changed test fails on an assertion; with the change,
    all changed tests pass.
-3. Typecheck of touched packages (slot-limited), `related` tests with baseline compare, boot check.
-4. Reviewer (one round), then review-fix in place on a fixable rejection, then steps 1-3 again.
+3. Typecheck of touched packages (slot-limited), `related` tests with baseline compare, boot check, then the DEBT RATCHETS
+   (clean repair: any metric worse than the landing tip's rejects; the base is measured once per sha) and, for a hotspot
+   consolidation item, the SAFETY NET compared with the base by new failures only.
+4. Reviewer (one round; it checks centralization and duplication explicitly: fix in the central place, existing helper reused, no
+   conceptual duplication, a declared consolidation true and complete), then review-fix in place on a fixable rejection, then steps 1-3 again.
 5. Land under the landing lock; a slot whose base moved publishes by fast-forward or a clean replay onto a moved tip, otherwise
    hands the candidate back to slot 1 with nothing charged.
 

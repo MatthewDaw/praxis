@@ -1,0 +1,16 @@
+[Unit]
+Description=@PREFIX@ doctor: the one AI fixer (top tier; three questions every run: not running, not as fast as normal, a source of waste)
+
+[Service]
+Type=oneshot
+WorkingDirectory=@ROOT@
+EnvironmentFile=-@MODEL_ENV_FILE@
+Environment=DOCTOR_A=@ROOT@ CLAUDE_CONFIG_DIR=@ROOT@/claude-auth DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1
+ExecStart=/usr/bin/bash @ROOT@/doctor/doctor.sh
+TimeoutStartSec=95min
+RuntimeMaxSec=95min
+MemoryMax=6G
+MemorySwapMax=0
+TasksMax=800
+NoNewPrivileges=yes
+InaccessiblePaths=-@MODEL_ENV_FILE@ -%h/.ssh

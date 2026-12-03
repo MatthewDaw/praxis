@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# TEMPLATE doctor: the ONE AI fixer for a long run (<project>-doctor.timer every 30 min; also started by the mechanical wires
-# through <project>-doctor.service when one trips). Set A (the run directory) and keep doctor-prompt.md beside this script.
-# Simple prompt (doctor-prompt.md) + a short header; Sonnet by default, Opus only on escalation (previous run STUCK, or the same
-# problem in the two latest doctor.log entries). One doctor at a time (flock). Launches Claude exactly like bin/overseer.sh / run-turn.sh.
+# TEMPLATE doctor: the ONE AI fixer for every unattended run (<prefix>-doctor.timer, 20 min after the previous run ends; also
+# started by the mechanical wires through <prefix>-doctor.service when one trips). Installed by install-units.sh (doctor_kit.py).
+# It ALWAYS runs at the top tier (Opus on the Claude engine; the Opus tier on Codex = high reasoning effort): it must out-think
+# the pipeline it repairs. DOCTOR_MODEL overrides. Simple prompt (doctor-prompt.md, rendered from doctor-prompt.template.md) + a
+# short header. One doctor at a time (flock on shared/doctor.lock). Set DOCTOR_A (the run directory).
 set -uo pipefail
 A=${DOCTOR_A:?set DOCTOR_A to the run directory}
-SH=$A/shared; C=${DOCTOR_DIR:-$A/debt-campaign}
+SH=$A/shared; C=${DOCTOR_DIR:-$A/doctor}
 DLOG=$C/doctor.log; RLOG=$C/doctor-runs.log
-RUN_ID="dr-$(date +%Y%m%dT%H%M%S)"; RD=$C/doctor/$RUN_ID
+RUN_ID="dr-$(date +%Y%m%dT%H%M%S)"; RD=$C/runs/$RUN_ID
 stamp() { date +%Y-%m-%dT%H:%M:%S%z; }
 
 exec 9>>"$SH/doctor.lock"
@@ -27,26 +28,9 @@ if [ -f "$SH/doctor-trigger.json" ]; then
   TRIG=$(python3 -c 'import json,sys;t=json.load(open(sys.argv[1]));print(t.get("kind","")+": "+t.get("reason",""))' "$RD/trigger.json" 2>/dev/null)
 fi
 
-# Escalation: sonnet unless the last run ended STUCK, or the last two non-OK runs describe the same problem.
-read -r MODEL WHY < <(python3 - "$DLOG" "${DOCTOR_MODEL:-}" <<'PY'
-import re, sys, difflib
-log, forced = sys.argv[1], sys.argv[2]
-if forced: print(forced, "forced-by-env"); raise SystemExit
-runs = []
-for l in open(log, errors="ignore").read().splitlines():
-    m = re.match(r"^\S+ \S+ verdict=(\w+)", l)
-    if m: runs.append({"v": m.group(1), "found": ""})
-    elif runs and l.strip().startswith("found:"): runs[-1]["found"] = l.split("found:", 1)[1].strip()
-norm = lambda s: re.sub(r"\d+", "#", s.lower())[:200]
-why = ""
-if runs and runs[-1]["v"] == "STUCK": why = "previous-run-STUCK"
-elif len(runs) >= 2 and runs[-1]["v"] != "OK" and runs[-2]["v"] != "OK" and \
-     difflib.SequenceMatcher(None, norm(runs[-1]["found"]), norm(runs[-2]["found"])).ratio() >= 0.8: why = "same-problem-twice"
-print("opus" if why else "sonnet", why or "default")
-PY
-)
-MODEL=${MODEL:-sonnet}; WHY=${WHY:-default}
-case "$MODEL" in sonnet|opus) ;; *) MODEL=sonnet;; esac
+# Top tier, always (owner 2026-12-03). The previous-run history is still in the header; there is no cheaper default to escalate from.
+MODEL=${DOCTOR_MODEL:-opus}; WHY="top tier by design (codex = high reasoning effort)"
+case "$MODEL" in sonnet|opus) ;; *) MODEL=opus;; esac
 
 {
   echo "# Header (written by doctor.sh)"
@@ -65,7 +49,7 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 cd "$A"
 WRAP=()
 [ "$DENG" = codex ] && WRAP=(python3 "$A/bin/engine.py" run --role doctor --engine codex --)
-timeout --kill-after=60 1440 "${WRAP[@]}" $HOME/.local/bin/claude -p --model "$MODEL" --output-format stream-json --verbose \
+timeout --kill-after=60 ${DOCTOR_TIMEOUT_S:-5400} "${WRAP[@]}" $HOME/.local/bin/claude -p --model "$MODEL" --output-format stream-json --verbose \
   --dangerously-skip-permissions --no-session-persistence --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
   --disable-slash-commands --tools Bash,Read,Write,Edit,Glob,Grep \
   <"$RD/prompt.md" >"$RD/events.jsonl" 2>"$RD/stderr.log"

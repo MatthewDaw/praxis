@@ -163,6 +163,27 @@ Remediation under this axis stays af-clean-shaped, which means it stays LOCATED:
 - **OUT** — turning ON a checker that is not configured, flipping `strict` where it is off, or any
   change that leaves the repo redder than it found it. Those are project tickets, not a cleanup pass.
 
+## Shared with the audit's cleanup lane
+
+af-audit-fix no longer runs a separate refactor pass: its "clean repair" loop (`../af-audit-fix/references/clean-repair.md`) has a
+low-priority cleanup lane that takes small, risk-tiered chunks (dead code, clones, structure, conventions) while repairs run. That
+lane and this skill are ONE engine for "what is safe to delete or merge": located findings through `findings.admit_finding`, the blind
+verifier per change class, the witness-tiered applier, the risk-stratified commit stack, with the lane's tier gates (T0 deletion,
+T1 mechanical, T2 behavioral), base results cached per sha, new-failures-only comparison with known-red excluded, and ratchets
+(`debt_guard.py`) that only tighten. Do not fork the judgment: a cleanup chunk's prompt (`prompts/cleanup-chunk.md`) says to follow
+af-clean's rules, and `/af-clean` on a repo that already has `debt.json` should read its baselines and tighten them as it lands.
+The consolidation-class verifier question ("do all former call sites behave identically?") is the same one a hotspot consolidation
+item faces.
+
+## Unattended or large runs: install the doctor (required)
+
+A run that will go on without you (a large repo, a scheduled or remote `--apply`, a multi-hour validation) installs and enables the
+doctor by default, before starting: `python3 ../af-audit-fix/references/durable-runner-template/doctor_kit.py install --root <run dir>
+--prefix <prefix> --enable --env-file <model env file>`, then set `<run dir>/doctor.json` (goal, status commands). It asks three
+questions every run (not running, not as fast as normal, a source of waste found from first principles), judges by outcomes, and
+fixes what it finds within hard limits. See "Doctor (required for every unattended run)" in
+`../af-audit-fix/references/doctor-required.md`. A short interactive run does not need it.
+
 ## Never
 
 - Never delete on your own say-so — blind verification is not optional and cannot be self-served.

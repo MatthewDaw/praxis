@@ -101,6 +101,20 @@ service-bound Windows keepalive. It does not change global WSL settings, restart
 other services, pull/reset a shared checkout or push code. `--render-only` previews
 the isolated artifacts without changing the project or starting anything.
 
+## Install the doctor (default, required)
+
+The managed runtime gets the doctor like every unattended run (`../af-audit-fix/references/doctor-required.md`). After the setup
+command succeeds, on the same host, with the actual runtime directory and project:
+
+```sh
+python3 "$FACTORY/skills/af-audit-fix/references/durable-runner-template/doctor_kit.py" install \
+  --root ~/.praxis/runtimes/"$PROJECT" --prefix praxis-af-"$PROJECT" --enable
+```
+
+Then set `doctor.json` there (`goal`: finish the build set; `status_commands`: `~/.praxis/runtimes/<project>/bin/af-runtime observe`,
+the service journal) and delete `doctor/doctor-prompt.md` so the next install re-renders it. It is top-tier, wakes 20 minutes after
+its last run ends, may run 90 minutes with 6 GB, and never touches another project's services. Skip it only when the owner says so.
+
 ## Confirm and return
 
 Verify the actual owning service is active, inspect its journal, and confirm a
@@ -114,6 +128,7 @@ Report the observed state plus these commands with the actual project substitute
 systemctl --user status praxis-af-<project>.service
 journalctl --user -u praxis-af-<project>.service -f
 ~/.praxis/runtimes/<project>/bin/af-runtime observe
+systemctl --user list-timers 'praxis-af-<project>-doctor.timer'
 systemctl --user stop praxis-af-<project>.service
 ```
 

@@ -578,7 +578,7 @@ def sc_watchdog_one_pass_wires(e):
     root = e.tmp / "wd"
     (root / "shared").mkdir(parents=True)
     e.core.wj(root / "pipeline.json", {"unit_prefix": "P", "disk": {"linux_stop_gb": 0, "host_stop_gb": 0},
-                                       "timers": ["repair", "overseer"]})
+                                       "timers": ["repair", "doctor"]})
     env = stub_path(e, {})
     (e.tmp / "active").write_text("P-repair.timer\n")
     t = int(time.time() * 1e6)
@@ -597,11 +597,11 @@ def sc_watchdog_one_pass_wires(e):
                                  capture_output=True, text=True, timeout=60)
     out = run()
     log = (e.tmp / "stub.log").read_text()
-    check("start P-overseer.timer" in log and "start P-repair.timer" not in log, f"down timer restarted: {out.stdout}{out.stderr}")
+    check("start P-doctor.timer" in log and "start P-repair.timer" not in log, f"down timer restarted: {out.stdout}{out.stderr}")
     check("crash-loop" not in out.stdout, f"another program's crash loop is not this run's: {out.stdout}")
     (e.tmp / "journal.jsonl").write_text(journal("P-recheck.service"))
     out = run()
-    check("crash-loop: started the overseer" in out.stdout, f"this run's crash loop starts the overseer: {out.stdout}{out.stderr}")
+    check("crash-loop: started the doctor" in out.stdout, f"this run's crash loop starts the doctor: {out.stdout}{out.stderr}")
     (e.tmp / "stub.log").write_text("")
     e.core.wj(root / "shared/run-complete.json", {"ts": time.time()})
     out = run()
@@ -643,9 +643,14 @@ def sc_install_units_and_deploy_kit(e):
     after its replay test passes on the staging copy, with a verified backup named in ops-notes."""
     home = e.tmp / "home"
     env = {**stub_path(e, {}), "HOME": str(home), "USER": "u"}
-    r = subprocess.run(["bash", str(e.bindir / "install-units.sh"), "/srv/run", "P", "/srv/run/bin/repair", "/srv/run/bin/lane-stack.sh run",
-                        "/srv/run/bin/boot", "/srv/run/model.env"], env=env, capture_output=True, text=True)
+    srv = e.tmp / "srv-run"
+    r = subprocess.run(["bash", str(e.bindir / "install-units.sh"), str(srv), "P", f"{srv}/bin/repair", f"{srv}/bin/lane-stack.sh run",
+                        f"{srv}/bin/boot", f"{srv}/model.env"], env=env, capture_output=True, text=True)
     check(r.returncode == 0, r.stderr)
+    check("P-doctor.timer" in {p.name for p in (home / ".config/systemd/user").iterdir()}
+          and "enable --now P-doctor.timer" in (e.tmp / "stub.log").read_text()
+          and (srv / "doctor/doctor.sh").exists() and (srv / "doctor/doctor-prompt.md").exists(),
+          "the doctor is installed and its timer enabled by default")
     units = {p.name: p.read_text() for p in (home / ".config/systemd/user").iterdir()}
     left = [n for n, t in units.items() if "@ROOT@" in t or "@PREFIX@" in t or "@REPAIR_CMD@" in t]
     check(not left and "P-gate@.service" in units and "P-recheck.timer" in units, f"rendered: {sorted(units)} {left}")

@@ -1,0 +1,18 @@
+{
+  "_why": "Debt guards (debt_guard.py). One shell command per metric, run in <tree>/<path>; it prints a number on its last line (lower is better). Phase 0 baselines them (debt_guard.py init); the landing gate rejects any increase; the close reports before and after. Replace the commands with your toolchain's. A project with its own ratchet script sets check_cmd instead of metrics.",
+  "path": ".",
+  "baseline_path": "debt/baseline.json",
+  "timeout_s": 900,
+  "check_cmd": "",
+  "lockfile_cmd": "npm ci --dry-run --ignore-scripts",
+  "metrics": {
+    "clones": "npx --no-install jscpd src --silent --reporters json --output /tmp/jscpd-out >/dev/null 2>&1; node -e \"console.log(require('/tmp/jscpd-out/jscpd-report.json').statistics.total.clones)\"",
+    "complexity": "npx --no-install eslint . -f json --rule 'complexity:[\"warn\",15]' | node -e \"let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).reduce((n,f)=>n+f.messages.filter(m=>m.ruleId==='complexity').length,0)))\"",
+    "files_over_limit": "git ls-files '*.ts' '*.tsx' | xargs wc -l | awk '$2!=\"total\" && $1>500' | wc -l",
+    "functions_over_limit": "echo 0",
+    "type_escapes": "git grep -nE '(: any\\b|as any\\b|@ts-ignore|@ts-expect-error|as unknown as)' -- '*.ts' '*.tsx' | grep -v 'escape-hatch:' | wc -l",
+    "dead_code": "npx --no-install knip --reporter json | node -e \"let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).issues.length))\"",
+    "restricted_imports": "npx --no-install eslint . -f json --rule 'no-restricted-imports:[\"error\",{\"patterns\":[]}]' | node -e \"let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).reduce((n,f)=>n+f.messages.filter(m=>m.ruleId==='no-restricted-imports').length,0)))\""
+  },
+  "slack": {}
+}

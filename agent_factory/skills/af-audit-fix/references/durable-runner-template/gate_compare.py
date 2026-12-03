@@ -16,7 +16,7 @@ Exit 0: no real regression (pass). Exit 2: differing tests still need their one 
 import argparse, json, os, sys, time
 from pathlib import Path
 
-A = Path(os.environ.get("DEBT_A", "/home/mattd/audits/mvpvu-20261128"))
+A = Path(os.environ.get("DEBT_A") or os.environ.get("AUDIT_RUNNER_ROOT") or ".")   # the run directory
 KNOWN = A / "shared/debt/known-red-base.json"
 BAD = {"failed", "timedout", "interrupted", "unexpected", "error"}
 
