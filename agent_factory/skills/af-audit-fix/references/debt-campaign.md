@@ -254,7 +254,7 @@ up on ideas like that so that next time I ask there won't be any obvious ways to
 - **Six speed-ups**, each enforced by code, not only by prompt:
   1. *Move-only structure splits* (`move_only.cjs`, command `move-only`, tier `move-only`): a split that moves whole top-level declarations unchanged into new modules and
      only rewrites import/export lines is verified mechanically (AST identical per moved declaration; every other statement stays in its file, unchanged and in order;
-     no import rewired to a different implementation; inert initializers only, which includes reads of the file's own imports) and lands with typecheck, related units and
+     no import rewired to a different implementation; every name a surviving file exported is still exported, re-exported from the new module; inert initializers only, which includes reads of the file's own imports) and lands with typecheck, related units and
      check:debt, no browser gate. Function-length splits that change code keep the full gate. The structure prompt prefers move-only splits, largest files first; the ledger records the tier.
   2. *Fail-fast gate order* (`gate_order.py`, command `gate`): typecheck, related units, check:debt/lint, then the browser comparison, every chunk and area gate through the
      helper, which refuses a later tier before the cheaper ones passed on this tree content, stops everything after a failure, and records timings per gate
