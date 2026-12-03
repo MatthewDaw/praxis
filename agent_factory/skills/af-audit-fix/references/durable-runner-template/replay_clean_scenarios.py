@@ -349,7 +349,7 @@ def sc_doctor_flags_missing_praxis_line(e):
         (home / ".local/bin/claude").write_text("#!/bin/bash\ncat >\"$FAKE_PROMPT\"\nrid=$(grep -o 'run id: dr-[0-9T]*' \"$FAKE_PROMPT\" | head -1 | cut -d' ' -f3)\n"
                                                   "printf '%s %s verdict=%b' \"$(date +%Y-%m-%dT%H:%M:%S%z)\" \"$rid\" \"$FAKE_ENTRY\" >>\"$DOCTOR_A/doctor/doctor.log\"\n")
         (home / ".local/bin/claude").chmod(0o755)
-        env = {**os.environ, "HOME": str(home), "DOCTOR_A": str(root), "FAKE_ENTRY": entry, "FAKE_PROMPT": str(root / "fake-prompt.txt"), "DOCTOR_TIMEOUT_S": "60"}
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith(("PRAXIS_", "DOCTOR_", "GIT_"))}, "HOME": str(home), "DOCTOR_A": str(root), "FAKE_ENTRY": entry, "FAKE_PROMPT": str(root / "fake-prompt.txt"), "DOCTOR_TIMEOUT_S": "60"}
         r = _sh(["bash", str(HERE / "doctor.template.sh")], env=env)
         log = (root / "doctor/doctor.log").read_text()
         check(("praxis: MISSING" in log) == expect_missing, f"{case}: praxis line handling wrong:\n{log}\n{r.stderr[-300:]}")
@@ -379,7 +379,10 @@ def sc_praxis_sync(e):
     sync = run_dir / "doctor/praxis-sync.sh"
     sync.write_text((HERE / "praxis-sync.template.sh").read_text()); sync.chmod(0o755)
     def go(test="true", **kw):
-        env = {**os.environ, "DOCTOR_A": str(run_dir), "PRAXIS_WORKTREE": str(root / "doc"), "PRAXIS_SERVER": str(root / "server"), "PRAXIS_TEST_CMD": test, **kw}
+        # the test may itself run inside a real sync service: never inherit its PRAXIS_*, DOCTOR_* or GIT_* settings
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("PRAXIS_", "DOCTOR_", "GIT_"))}
+        env = {**clean, "DOCTOR_A": str(run_dir), "PRAXIS_WORKTREE": str(root / "doc"), "PRAXIS_SERVER": str(root / "server"), "PRAXIS_TEST_CMD": test,
+               "PRAXIS_SYNC_LOG": str(run_dir / "doctor/praxis-sync.log"), **kw}
         _sh(["bash", str(sync)], env=env)
         return (run_dir / "doctor/praxis-sync.log").read_text()
     trig = run_dir / "shared/doctor-trigger.json"
