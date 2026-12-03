@@ -44,16 +44,46 @@ the base-cache hit rate and tokens per landed change by role, and derives FLAG l
 | BASE_CACHE | hit rate < 30% with >= 5 gates | cache |
 | OVERLAP | concurrent chunks held overlapping files, or ticks held work back on overlap | disjoint targets |
 | NO_LANDING | >= 90 turn-minutes and nothing landed | find the cause |
+| GATE_SETUP | a gate wrapper failed before any compiler or test ran (row 139) | infrastructure / command validation |
+| GATE_CWD | an npm gate ran above its package.json, before execution (row 139) | command cwd |
+| REPLAY_SELECTION | a paired replay omitted required differing test identities (row 139) | selection preflight |
+| QUEUED_SCOPE | an overlap wait comes only from future follow-up anchors (row 139) | active scope |
+| ORPHAN_GATE | a capped model released an item while its host gates still run (row 139) | retain job ownership |
 
 The doctor prompt REQUIRES running it (questions 2 and 3) and acting on every FLAG: a fix, or a one-line reason in `doctor.log` ("why this is not
 waste"); the entry carries a `flags:` line and `doctor.template.sh` appends `flags: MISSING` when open flags were not answered. THE RULE: if the owner
 or the coordinator ever finds an obvious speed-up the doctor missed, that counts as a doctor failure; the doctor fixes it and adds a new FLAG rule for it to
 `efficiency.py` (with a test), through the normal safe install, so the same kind of waste is caught automatically next time.
 
+## Make it permanent (row 140)
+
+Fixes the doctor makes inside one run die with that run unless they reach Praxis. So the prompt has a "Make it permanent" step: after EVERY generic fix
+(scheduling, concurrency, gates, caching, efficiency flags, watchdog rules, prompts, lessons about running jobs in parallel) the doctor ports the generic
+version into its own Praxis worktree (`doctor.json` `praxis_worktree`, default `~/praxis-doctor`, branch `doctor/ports` tracking origin/main):
+
+1. the template code (`campaign_core.py`, `efficiency.py`, `gate_order.py`, `gate_compare.py`, `base_cache.py`, the doctor files themselves ...);
+2. the docs (`debt-campaign.md`, `doctor-required.md`, `SKILL.md` when the phase order changes) and a new `incident-ledger.md` row;
+3. a replay scenario that FAILS on the old template and passes on the new;
+4. it runs `replay-test.py` (must end `PASS`) and commits on `doctor/ports`. It NEVER pushes: the doctor's unit hides `~/.ssh`.
+
+What counts as generic: no project paths, hostnames, names or secrets; every value an env var, config key or argument with a neutral default; useful to a run on a
+different codebase. Project-only repairs are not ported; the entry says `praxis: nothing generic`. Every doctor.log entry therefore carries
+`praxis: <commit sha | nothing generic>`, and `doctor.template.sh` appends `praxis: MISSING` to a FIXED entry without one (same mechanism as `flags: MISSING`).
+
+**The sync unit (`PREFIX-praxis-sync.service` + `.timer`, script `praxis-sync.template.sh`, installed to `<root>/doctor/praxis-sync.sh`)** is the push half and runs
+OUTSIDE the doctor's sandbox (no `InaccessiblePaths` for `~/.ssh`), every 30 minutes. Each run: fetch origin; rebase `doctor/ports` onto origin/main; re-run the Praxis replay
+test; if it passes and there are commits, push `doctor/ports` to origin/main as a FAST-FORWARD (never `--force`) and `git pull --ff-only` the live Praxis checkout
+(`PRAXIS_SERVER`), skipping that pull with the reason logged when local edits would conflict with the incoming files. A rebase conflict, a failing test or a rejected push pushes
+nothing and writes `shared/doctor-trigger.json` (kind `praxis-sync`) so the next doctor run fixes it first. A dirty doctor worktree (a port in progress) is skipped.
+Everything is logged to `<root>/doctor/praxis-sync.log`. Other checkouts of Praxis (the coordinator's machine) are pulled by the coordinator, not by the doctor or the sync.
+One-time setup per host: `git -C <praxis checkout> worktree add -b doctor/ports ~/praxis-doctor origin/main && git -C ~/praxis-doctor branch --set-upstream-to=origin/main`.
+`install-units.sh` renders and enables the sync timer with the doctor (`NO_PRAXIS_SYNC=1` opts out; the script skips cleanly until the worktree exists).
+Replay: `sc_doctor_template`, `sc_doctor_flags_missing_praxis_line` (runs the template doctor.sh with a fake model), `sc_praxis_sync` (throwaway origin: push, no-op, failing test, rebase conflict, dirty worktree, live-checkout clash).
+
 ## Authority and limits
 
 Full authority to edit pipeline code, prompts and config, land ready work behind its gates, split or re-queue items, restart units,
-clean regenerable junk and finish a stuck item itself. Hard limits: never push git, never delete data, branches or audit evidence,
+clean regenerable junk and finish a stuck item itself. Hard limits: never push git (the one exception is committing, never pushing, in the Praxis doctor worktree), never delete data, branches or audit evidence,
 never print secrets, never touch other projects, the Praxis API or protected services, no host reboot, no lifting a deliberate
 pause except through the run's own resume step; owner product rules stand.
 Every change goes through: staging copy, tests (`replay-test.py --bindir <staging>`), verified backup, re-read then atomic install,

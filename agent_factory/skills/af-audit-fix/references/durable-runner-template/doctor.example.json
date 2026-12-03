@@ -7,5 +7,7 @@
   "protected_services": "services of other projects, the Praxis API",
   "never_extra": "",
   "extra_questions": "",
-  "doctor_dir": "doctor"
+  "doctor_dir": "doctor",
+  "praxis_worktree": "$HOME/praxis-doctor",
+  "praxis_skill_dir": "agent_factory/skills/af-audit-fix"
 }

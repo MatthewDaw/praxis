@@ -320,8 +320,104 @@ def sc_doctor_template(e):
         check(md.exists(), f"{md} missing")
         s = md.read_text()
         check("Doctor (required for every unattended run)" in s or "doctor-required.md" in s, f"{name}/SKILL.md must point at the doctor section")
+    # row 140: Make it permanent
+    check("## Make it permanent" in text and "Never push: your sandbox has no ssh keys" in text and "What counts as generic" in text and "no project paths, hostnames, names or secrets" in text
+          and "FAILS on the old template" in text and "replay-test: PASS" in text and 'praxis: <the sha of your commit on doctor/ports' in text and "nothing generic" in text, "the Make-it-permanent step")
+    check("praxis: MISSING" in script and "verdict=FIXED" in script and (HERE / "praxis-sync.template.sh").exists(), "doctor.sh flags a FIXED entry without a praxis line; the sync script ships")
+    check((HERE / "systemd/PREFIX-praxis-sync.service").exists() and "OnUnitInactiveSec=30min" in (HERE / "systemd/PREFIX-praxis-sync.timer").read_text()
+          and "InaccessiblePaths" not in "\n".join(l for l in (HERE / "systemd/PREFIX-praxis-sync.service").read_text().splitlines() if not l.startswith("#")), "sync unit: every 30 min, keeps ~/.ssh")
     shared = (skills / "af-audit-fix/references/doctor-required.md").read_text()
+    check("## Make it permanent" in shared and "praxis-sync" in shared, "doctor-required.md documents Make it permanent and the sync unit")
     check("Doctor (required for every unattended run)" in shared and "install-units.sh" in shared and "NO_DOCTOR" in shared, "the shared doctor section")
 
 
-SCENARIOS = [sc_gate_clean_repair, sc_hotspot_trigger, sc_cleanup_lane, sc_phase0_guards_and_safety_net, sc_doctor_template]
+def _sh(cmd, cwd=None, env=None):
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+
+
+def sc_doctor_flags_missing_praxis_line(e):
+    """Run the TEMPLATE doctor.sh end to end with a fake `claude`: a FIXED entry without a `praxis:` line gets `praxis: MISSING` appended, one with a line (a sha or
+    `nothing generic`) does not, an OK entry needs none, and the rendered prompt the model receives contains the Make-it-permanent step."""
+    import os, tempfile
+    for case, entry, expect_missing in (("fixed-no-line", "FIXED\n    found: x\n    changed: y\n", True), ("fixed-sha", "FIXED\n    found: x\n    changed: y\n    praxis: abc1234\n", False),
+                                        ("fixed-none", "FIXED\n    found: x\n    praxis: nothing generic\n", False), ("ok", "OK\n    found: on pace\n", False)):
+        root = Path(tempfile.mkdtemp(prefix=f"dd-{case}-", dir=e.tmp))
+        home = root / "home"
+        (home / ".local/bin").mkdir(parents=True)
+        (root / "shared").mkdir(); (root / "doctor").mkdir()
+        (root / "doctor/doctor-prompt.md").write_text(e.mod("doctor_kit").render_prompt({"project": "acme"}))
+        (home / ".local/bin/claude").write_text("#!/bin/bash\ncat >\"$FAKE_PROMPT\"\nrid=$(grep -o 'run id: dr-[0-9T]*' \"$FAKE_PROMPT\" | head -1 | cut -d' ' -f3)\n"
+                                                  "printf '%s %s verdict=%b' \"$(date +%Y-%m-%dT%H:%M:%S%z)\" \"$rid\" \"$FAKE_ENTRY\" >>\"$DOCTOR_A/doctor/doctor.log\"\n")
+        (home / ".local/bin/claude").chmod(0o755)
+        env = {**os.environ, "HOME": str(home), "DOCTOR_A": str(root), "FAKE_ENTRY": entry, "FAKE_PROMPT": str(root / "fake-prompt.txt"), "DOCTOR_TIMEOUT_S": "60"}
+        r = _sh(["bash", str(HERE / "doctor.template.sh")], env=env)
+        log = (root / "doctor/doctor.log").read_text()
+        check(("praxis: MISSING" in log) == expect_missing, f"{case}: praxis line handling wrong:\n{log}\n{r.stderr[-300:]}")
+        check("## Make it permanent" in (root / "fake-prompt.txt").read_text(), f"{case}: the doctor was not given the Make-it-permanent step")
+
+
+def sc_praxis_sync(e):
+    """The sync script against a throwaway origin: nothing to push is a no-op; a passing port is pushed as a fast-forward and the live checkout fast-forwarded;
+    a failing replay test, a rebase conflict and a dirty doctor worktree push nothing (the first two write a doctor trigger); local edits in the live checkout
+    that clash with incoming files stop only that pull; the doctor sandbox's missing ~/.ssh is irrelevant because only this script pushes."""
+    import os, tempfile
+    root = Path(tempfile.mkdtemp(prefix="ps-", dir=e.tmp))
+    g = lambda cwd, *a: _sh(["git", "-C", str(cwd), *a])
+    check(g(root, "init", "-q", "--bare", "-b", "main", str(root / "origin.git")).returncode == 0, "bare origin")
+    for name in ("seed", "server"):
+        _sh(["git", "clone", "-q", str(root / "origin.git"), str(root / name)])
+        for kv in (("user.email", "t@example.invalid"), ("user.name", "t")):
+            g(root / name, "config", *kv)
+    (root / "seed/a.txt").write_text("one\n"); (root / "seed/b.txt").write_text("b\n")
+    g(root / "seed", "add", "."); g(root / "seed", "commit", "-qm", "base"); g(root / "seed", "push", "-q", "origin", "HEAD:refs/heads/main")
+    g(root / "server", "pull", "-q", "origin", "main")
+    _sh(["git", "clone", "-q", str(root / "origin.git"), str(root / "doc")])
+    for kv in (("user.email", "t@example.invalid"), ("user.name", "t")):
+        g(root / "doc", *("config", *kv))
+    g(root / "doc", "checkout", "-q", "-b", "doctor/ports", "origin/main"); g(root / "doc", "branch", "-q", "--set-upstream-to=origin/main")
+    run_dir = root / "run"; (run_dir / "shared").mkdir(parents=True); (run_dir / "doctor").mkdir()
+    sync = run_dir / "doctor/praxis-sync.sh"
+    sync.write_text((HERE / "praxis-sync.template.sh").read_text()); sync.chmod(0o755)
+    def go(test="true", **kw):
+        env = {**os.environ, "DOCTOR_A": str(run_dir), "PRAXIS_WORKTREE": str(root / "doc"), "PRAXIS_SERVER": str(root / "server"), "PRAXIS_TEST_CMD": test, **kw}
+        _sh(["bash", str(sync)], env=env)
+        return (run_dir / "doctor/praxis-sync.log").read_text()
+    trig = run_dir / "shared/doctor-trigger.json"
+    origin_head = lambda: g(root / "origin.git", "rev-parse", "main").stdout.strip()
+    # nothing to push
+    check("nothing to push" in go(), "no commits is a no-op")
+    # a failing replay test pushes nothing and writes a trigger
+    (root / "doc/port.txt").write_text("port 1\n"); g(root / "doc", "add", "."); g(root / "doc", "commit", "-qm", "port 1")
+    before = origin_head()
+    out = go(test="echo 'replay-test: FAIL sc_x: boom'; exit 1")
+    check("replay test FAILED" in out and origin_head() == before and trig.exists() and "replay test fails" in trig.read_text(), f"a failing test must block the push and write a trigger: {out}")
+    trig.unlink()
+    # a dirty worktree is skipped
+    (root / "doc/port.txt").write_text("port 1 edited\n")
+    check("uncommitted changes" in go() and origin_head() == before, "dirty worktree skipped")
+    g(root / "doc", "checkout", "--", "port.txt")
+    # a local edit in the live checkout that clashes with the incoming file stops the pull only
+    (root / "server/port.txt").write_text("local edit\n")
+    out = go()
+    check("PUSHED" in out and origin_head() != before and g(root / "origin.git", "log", "--format=%s", "-1", "main").stdout.strip() == "port 1", f"a passing port is pushed: {out}")
+    check("NOT updated" in out and (root / "server/port.txt").read_text() == "local edit\n", f"clashing local edit must be skipped and kept: {out}")
+    (root / "server/port.txt").unlink()
+    # unrelated local edits do not block the fast-forward
+    (root / "server/b.txt").write_text("someone else's edit\n")
+    (root / "seed").joinpath("c.txt").write_text("c\n"); g(root / "seed", "add", "."); g(root / "seed", "commit", "-qm", "upstream c"); g(root / "seed", "pull", "-q", "--rebase", "origin", "main"); g(root / "seed", "push", "-q", "origin", "HEAD:refs/heads/main")
+    out = go()
+    check("fast-forwarded" in out and (root / "server/c.txt").exists() and (root / "server/b.txt").read_text() == "someone else's edit\n", f"live checkout must fast-forward around unrelated edits: {out}")
+    # rebase conflict: abort, nothing pushed, trigger written
+    (root / "doc/a.txt").write_text("doctor version\n"); g(root / "doc", "commit", "-qam", "port 2 touches a.txt")
+    (root / "seed/a.txt").write_text("upstream version\n"); g(root / "seed", "commit", "-qam", "upstream a"); g(root / "seed", "push", "-q", "origin", "HEAD:refs/heads/main")
+    before = origin_head()
+    out = go()
+    check("CONFLICT" in out and origin_head() == before and trig.exists() and "conflicts" in trig.read_text()
+          and g(root / "doc", "status", "--porcelain").stdout.strip() == "" and "rebase" not in g(root / "doc", "status").stdout.splitlines()[0], f"rebase conflict must abort, push nothing, write a trigger: {out}")
+    # never overwrite a trigger already waiting
+    trig.write_text('{"kind":"x","reason":"y"}')
+    go()
+    check(json.loads(trig.read_text())["kind"] == "x", "a pending trigger must not be clobbered")
+
+
+SCENARIOS = [sc_gate_clean_repair, sc_hotspot_trigger, sc_cleanup_lane, sc_phase0_guards_and_safety_net, sc_doctor_template, sc_doctor_flags_missing_praxis_line, sc_praxis_sync]

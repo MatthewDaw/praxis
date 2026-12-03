@@ -1,0 +1,13 @@
+[Unit]
+Description=@PREFIX@ Praxis sync: rebase the doctor's generic ports (branch doctor/ports) onto origin/main, replay-test, fast-forward push, fast-forward the live checkout
+
+[Service]
+Type=oneshot
+WorkingDirectory=@ROOT@
+Environment=DOCTOR_A=@ROOT@ PRAXIS_WORKTREE=@PRAXIS_WORKTREE@ PRAXIS_SERVER=@PRAXIS_SERVER@
+ExecStart=/usr/bin/bash @ROOT@/doctor/praxis-sync.sh
+TimeoutStartSec=30min
+MemoryMax=3G
+TasksMax=400
+NoNewPrivileges=yes
+# deliberately NO InaccessiblePaths for ~/.ssh: this unit is the only one that pushes (the doctor's own unit cannot)

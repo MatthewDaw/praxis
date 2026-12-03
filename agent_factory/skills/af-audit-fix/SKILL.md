@@ -73,7 +73,8 @@ Every unattended run installs and enables the doctor by default: one top-tier AI
 not running, is it not running as fast as it normally does, is there a clear source of waste, found from first principles and not
 from a checklist), judges by outcomes (landed shas, metric deltas, state changes) never activity, and builds the fix itself within
 hard safety limits. `install-units.sh` installs it with the runner (opt out only with `NO_DOCTOR=1`); a run without the audit
-runner uses `doctor_kit.py install --enable`. Full rules, limits and install steps: [doctor-required.md](references/doctor-required.md).
+runner uses `doctor_kit.py install --enable`. After every generic fix the doctor also makes it permanent: it ports the fix, docs, a ledger row and a failing-on-old replay scenario
+into a Praxis worktree and commits (never pushes); a sync timer outside its sandbox rebases, re-tests and fast-forward pushes it. Full rules, limits and install steps: [doctor-required.md](references/doctor-required.md).
 
 ## Prepare and audit
 

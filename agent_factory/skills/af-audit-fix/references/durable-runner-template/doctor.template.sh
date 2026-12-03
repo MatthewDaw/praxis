@@ -50,6 +50,7 @@ lines_before=$(wc -l <"$DLOG")
 echo "$(stamp) ov-$RUN_ID started model=$MODEL why=$WHY${TRIG:+ trigger=${TRIG:0:200}}" >>"$RLOG"
 export HOME=${HOME:?} PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 export CLAUDE_CONFIG_DIR=$A/claude-auth DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1
+export GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-doctor} GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-doctor@localhost} GIT_COMMITTER_NAME=${GIT_COMMITTER_NAME:-doctor} GIT_COMMITTER_EMAIL=${GIT_COMMITTER_EMAIL:-doctor@localhost}   # row 140: the doctor commits its Praxis ports
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 cd "$A"
 WRAP=()
@@ -87,6 +88,10 @@ PY
 # row 138: an entry must answer every open efficiency FLAG ("flags:" line); a missing answer is recorded for the next run and the owner
 if [ -n "${EFF:-}" ] && tail -n +"$((lines_before + 1))" "$DLOG" | grep -q "$RUN_ID verdict=" && ! tail -n +"$((lines_before + 1))" "$DLOG" | grep -q "^ *flags:"; then
   echo "    flags: MISSING -- $(echo "$EFF" | wc -l) efficiency FLAG line(s) were open and this entry does not answer them (fix each or say why it is not waste)" >>"$DLOG"
+fi
+# row 140 (Make it permanent): a FIXED entry must say what it ported to Praxis (`praxis: <sha>` or `praxis: nothing generic`); a missing line is recorded the same way as flags
+if tail -n +"$((lines_before + 1))" "$DLOG" | grep -q "$RUN_ID verdict=FIXED" && ! tail -n +"$((lines_before + 1))" "$DLOG" | grep -q "^ *praxis:"; then
+  echo "    praxis: MISSING -- a FIXED entry must port the generic part of its fix to the Praxis worktree and name the commit (or say nothing generic)" >>"$DLOG"
 fi
 if ! tail -n +"$((lines_before + 1))" "$DLOG" | grep -q "$RUN_ID verdict="; then
   { echo "$(stamp) $RUN_ID verdict=STUCK model=$MODEL"
