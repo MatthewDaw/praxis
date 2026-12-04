@@ -608,3 +608,16 @@ A separately authorized execution continuation may renew the same critical-job h
 
 
 Browser evidence composition accepts ordinary tracked source modes100644 and100755 only when the mode remains unchanged across sources. Mode changes and symlinks refuse; executable bits never waive unchanged runtime, complete identity census, dependency closure or failed-result provenance.
+
+## Worktree reaper: no stray worktrees, no lost branches
+
+A multi-lane campaign leaves worktrees and branches behind (base trees, staging trees, rejected attempts, prepared fixes), and the finished work in
+them is easy to lose. `durable-runner-template/worktree_reaper.py` is the generic guard and the campaign tick calls `worktree_reaper.tick(...)` on every
+pass. It never deletes: a branch contained in an integration ref moves to `refs/archive/merged/<name>`, a rejected or superseded attempt to
+`refs/archive/wip/<name>`, a dirty tree is committed to a WIP ref (deterministic, so identical dirt is stored once) before its worktree is removed, and
+unmerged work no item owns is copied to `refs/archive/rescued/<name>` and appended to `rescued-work.jsonl` (branch, sha, files, summary, whether the
+consolidation queue already tracks it) so it is gated and landed instead of merged blind. Every action is a line in `shared/worktrees-manifest.jsonl`
+with its UNDO (`git worktree add <dir> refs/archive/...`). Protected, never touched: a process, unit, lane target, pin symlink or lease uses the tree, a
+work item that is not done owns it, the registry still says open, it is an integration ref, or it changed recently. The tick pass handles done items and
+flags (every 30 min) stray checkouts and unmerged branches older than 6 h that no item owns; `level="full"` also consolidates every unprotected tree.
+Proof: `test_worktree_reaper.py` (`RT:sc_worktree_reaper_archives_never_deletes`).

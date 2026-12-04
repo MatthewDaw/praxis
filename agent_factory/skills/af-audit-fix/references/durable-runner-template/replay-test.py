@@ -916,5 +916,8 @@ SCENARIOS += _unpublished_preparation.SCENARIOS
 _browser_content_modes=load(HERE,'replay_browser_content_modes_scenarios')
 SCENARIOS += _browser_content_modes.SCENARIOS
 
+_worktree_reaper=load(HERE,'replay_worktree_reaper_scenarios')
+SCENARIOS += _worktree_reaper.SCENARIOS
+
 if __name__ == "__main__":
     raise SystemExit(main())
