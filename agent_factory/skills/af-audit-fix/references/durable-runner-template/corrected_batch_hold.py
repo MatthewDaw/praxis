@@ -10,8 +10,8 @@ def terminal(root,a,state):
  job=json.loads(p.read_text());R.need(job['unit']==a['critical_unit']and Path(job['log']).resolve()==log.resolve(),'critical job identity changed')
  return state(a['critical_unit'])=='inactive'and re.search(r'\n?EXIT=\d+\s*$',log.read_text())is not None
 
-def wait(root,lane):
- root=Path(root).resolve();path=root/'shared/corrected-native-batch-hold.json'
+def wait(root,lane,*,control_name="corrected-native-batch-hold.json"):
+ root=Path(root).resolve();R.need(control_name in ('corrected-native-batch-hold.json','corrected-native-batch-hold-renewal.json'),'unknown hold control');path=root/'shared'/control_name
  if not path.exists():return False
  a=json.loads(path.read_text());spec,plan,_=S.authority(root);F,_=R.modules(root);now=time.time()
  R.need(a['schema']==1 and a['approved_by']=='coordinator'and re.fullmatch('[a-z0-9-]+',a['claim_id'])and a['created']<=now and a['created']<a['expires']<=a['created']+600,'invalid finite batch hold')

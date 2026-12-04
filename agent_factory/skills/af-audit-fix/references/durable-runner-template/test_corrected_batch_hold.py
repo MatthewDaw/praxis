@@ -17,6 +17,9 @@ class Controls(unittest.TestCase):
  def test_owner(self):H.S.ownership.side_effect=ValueError('foreign');self.assertRaises(Exception,H.wait,self.root,'3');self.assertFalse(list(self.td.glob('*ack.json')))
  def test_dirty(self):H.B.candidate_identity.side_effect=ValueError('dirty');self.assertRaises(Exception,H.wait,self.root,'3')
  def test_tamper_during_hold(self):H.D.digest.side_effect=['seal','changed'];self.assertRaises(Exception,H.wait,self.root,'3')
+ def test_separate_renewal_preserves_original_claim(self):
+  original=self.p.read_bytes();renew=self.root/'shared/corrected-native-batch-hold-renewal.json';renew.write_bytes(original);self.assertTrue(H.wait(self.root,'3',control_name=renew.name));self.assertEqual(self.p.read_bytes(),original);ack=json.loads(next(self.td.glob('*-ack.json')).read_text());self.assertEqual(ack['claim']['path'],str(renew))
+ def test_unknown_control_path(self):self.assertRaises(Exception,H.wait,self.root,'3',control_name='../foreign.json')
 class Terminal(unittest.TestCase):
  def test_real_registration_and_log(self):
   with tempfile.TemporaryDirectory()as d:

@@ -23,5 +23,9 @@ def emit(root,lane):
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',type=Path,required=True);p.add_argument('--lane',required=True);p.add_argument('--emit',action='store_true');a=p.parse_args()
  if a.emit:print(emit(a.root,a.lane))
- else:admit(a.root,a.lane)
+ else:
+  if (a.root/'shared/corrected-native-batch-hold-renewal.json').exists():
+   import corrected_batch_hold as H
+   H.wait(a.root,a.lane,control_name='corrected-native-batch-hold-renewal.json')
+  admit(a.root,a.lane)
 if __name__=='__main__':main()
