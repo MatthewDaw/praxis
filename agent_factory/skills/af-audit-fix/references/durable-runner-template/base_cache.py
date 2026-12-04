@@ -272,7 +272,8 @@ def resolve(a, log, runner=None):
         print(f"unknown commit {a.sha}", file=sys.stderr)
         return 1, {}
     main_sha = subprocess.run(["git", "-C", str(A / "repo.git"), "rev-parse", "debt/main"], capture_output=True, text=True).stdout.strip()
-    prune(main_sha, log)
+    if not getattr(a, "preserve_cache", False):
+        prune(main_sha, log)
     tree = a.tree
     if not tree:
         r = subprocess.run(["bash", str(C / "lane.sh"), "base-tree", sha], capture_output=True, text=True, timeout=900)

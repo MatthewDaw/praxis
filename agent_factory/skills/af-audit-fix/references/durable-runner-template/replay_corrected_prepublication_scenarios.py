@@ -28,6 +28,6 @@ def sc_corrected_batch_cache_refresh_preserves_complete_native_identities(e):
     module=e.mod('test_batch_cache_refresh')
     suite=unittest.defaultTestLoader.loadTestsFromTestCase(module.BatchCacheRefresh)
     output=io.StringIO();result=unittest.TextTestRunner(stream=output,verbosity=2).run(suite)
-    assert result.testsRun==8 and result.wasSuccessful(),output.getvalue()
+    assert result.testsRun==9 and result.wasSuccessful(),output.getvalue()
 
 SCENARIOS.append(sc_corrected_batch_cache_refresh_preserves_complete_native_identities)

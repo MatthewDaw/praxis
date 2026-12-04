@@ -168,7 +168,7 @@ def shard(root,spec_path,lane):
   W.immutable(td/('shard-'+lane+'-admission.json'),dict(sha=spec['sha'],unit=unit,lane=lane,plan=a['plan'],postwarmup_available_mb=C.available_mb(),memory_max_bytes=int(cap),ts=time.time()))
   warm_barrier(root,spec,p,lane)
   B.PLAYWRIGHT_BATCH_FILES=4;args=argparse.Namespace(tree=str(tree),sha=spec['sha'],lane=lane,specs=p['files'][lane],out=str(out),item='final-gate',kind='playwright',workspace='',no_cache=False,lookup_only=False)
-  args.refresh_cache_per_batch=True;args.expected_file_ids={f:[identity for identity in expected if file_for(identity)==f] for f in p['files'][lane]}
+  args.preserve_cache=True;args.refresh_cache_per_batch=True;args.expected_file_ids={f:[identity for identity in expected if file_for(identity)==f] for f in p['files'][lane]}
   if spec.get('readonly_parallel_authority'):
    eligible=R.obj(root,spec['readonly_parallel_authority'])['files'];readonly=[f for f in p['files'][lane] if str(Path(R.configuration(root)['project_dir'])/f) in eligible];serial=[f for f in p['files'][lane]if f not in readonly];args.batch_groups=[g for g in [readonly,serial]if g]
   def native(kind,tree,ws,files,lane):

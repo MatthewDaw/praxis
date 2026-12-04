@@ -1,7 +1,9 @@
-import argparse,json,tempfile,unittest
+import argparse,json,tempfile,unittest,os,time
 from pathlib import Path
 from unittest.mock import patch
 import base_cache as B
+REAL_PRUNE=B.prune
+REAL_RUN=B.subprocess.run
 
 class BatchCacheRefresh(unittest.TestCase):
  def setUp(self):
@@ -35,6 +37,13 @@ class BatchCacheRefresh(unittest.TestCase):
   self.assertEqual(rc,1);self.assertFalse(s['complete'])
  def test_no_cache_runs_every_file_without_refresh(self):
   self.cache(self.files[0]);self.cache(self.files[1]);self.args.no_cache=True;rc,s=self.resolve();self.assertEqual(rc,0);self.assertEqual(self.calls,[self.files]);self.assertEqual(s['hits'],0)
+ def test_preserve_cache_keeps_actual_expired_entry_and_default_prunes_only_test_fixture(self):
+  old=B.CACHE/('b'*12);old.mkdir(parents=True);evidence=old/'retained-test-fixture.json';evidence.write_text('temporary test evidence');past=time.time()-13*3600;os.utime(old,(past,past))
+  def command(cmd,**kw):return argparse.Namespace(stdout=self.sha+'\n') if cmd[0]=='git' else REAL_RUN(cmd,**kw)
+  self.args.preserve_cache=True
+  with patch.object(B,'prune',REAL_PRUNE),patch.object(B.subprocess,'run',side_effect=command):
+   rc,s=self.resolve();self.assertEqual(rc,0);self.assertTrue(evidence.exists())
+   self.args.preserve_cache=False;rc,s=self.resolve();self.assertEqual(rc,0);self.assertFalse(old.exists())
  def test_unknown_or_interrupted_cache_verdict_never_reused(self):
   for status in ['interrupted','magic']:
    self.cache(self.files[0],status);self.assertIsNone(B.verified_completed_entry(self.sha,'playwright','fp','',self.files[0],B.file_hash(self.project/self.files[0]),self.ids[self.files[0]]))
