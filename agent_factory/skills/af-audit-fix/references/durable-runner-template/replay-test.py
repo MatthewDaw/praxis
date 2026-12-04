@@ -823,6 +823,9 @@ SCENARIOS += _joint_integration.SCENARIOS
 _failed_final = load(HERE, 'replay_failed_final_scenarios')
 SCENARIOS += _failed_final.SCENARIOS
 
+_heavy_check=load(HERE, 'replay_heavy_check_scenarios')
+SCENARIOS += _heavy_check.SCENARIOS
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bindir", default=str(HERE))

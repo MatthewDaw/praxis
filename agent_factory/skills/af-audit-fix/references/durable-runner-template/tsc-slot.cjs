@@ -5,6 +5,11 @@
 // a gate tsc waits for it, it leaves a want-<pid> marker there and writers do not take a free slot, so the gate goes next. After its slot(s), a tsc
 // waits (bounded, AUDIT_TSC_MEM_WAIT_S) until host MemAvailable >= AUDIT_TSC_NEED_MB, so it does not start into a dip and get killed by memguard.
 "use strict";
+let sharedHeavyAdmission=false;
+try { sharedHeavyAdmission=require("./heavy-check-slot.cjs").admit(); }
+catch(error){process.stderr.write(`[heavy-check refused before execution: ${error.message}]\n`);process.exit(75);}
+if(sharedHeavyAdmission) return;
+
 const fs = require("fs");
 const path = require("path");
 const script = process.argv[1] || "";
