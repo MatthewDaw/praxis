@@ -46,6 +46,28 @@ def harness(repo, sha):
     return {name: u.digest(subprocess.check_output(["git", "-C", str(repo), "show", sha + ":" + name])) for name in selected}
 
 
+def vitest_executable(repo, workspace):
+    """Nearest workspace/ancestor install, bounded by the explicit source tree.
+
+    Return the in-tree launcher path so the subprocess keeps its normal module
+    resolution. A linked launcher may resolve to its package in node_modules;
+    no PATH/global/outside-tree search is performed.
+    """
+    root = Path(repo).resolve()
+    cwd = (root / u.relative(workspace)).resolve()
+    u.require(cwd.is_dir() and cwd.is_relative_to(root), "workspace outside explicit source tree")
+    current = cwd
+    while True:
+        exe = current / "node_modules/.bin/vitest"
+        if exe.exists() or exe.is_symlink():
+            u.require(exe.is_file() and os.access(exe, os.X_OK) and exe.resolve().is_relative_to(root), "nearest Vitest launcher is invalid or outside explicit source tree")
+            return exe
+        if current == root:
+            break
+        current = current.parent
+    raise ValueError("Vitest executable missing within explicit source tree")
+
+
 def make_manifest(a, *, report, inventory, execution, source, report_root, normalized=False):
     job, turn = formal_context(a.job, a.gate, a.repo, a.gate_sha)
     files = [u.canonical_file(r if isinstance(r, str) else r["file"], a.workspace, report_root) for r in u.read(inventory)]
@@ -131,13 +153,12 @@ def run_corrected(a):
     u.require(state.get("Id") == job["unit"] and state.get("LoadState") == "loaded" and state.get("ActiveState") == "active", "formal job owner is not authoritatively active")
     for key, value in SEMANTIC.items():
         u.require(os.environ.get(key, value) == value, "known relevant semantic environment changed")
-    cwd = Path(a.repo) / a.workspace
+    cwd = Path(a.repo).resolve() / u.relative(a.workspace)
     changed = [u.relative(f) for f in a.changed_file]
     u.require(all(f.startswith(a.workspace + "/") for f in changed), "changed file outside workspace")
     selectors = [f[len(a.workspace) + 1:] for f in changed]
     report = turn / (a.label + "-raw.json"); inventory = turn / (a.label + "-files.json")
-    exe = cwd / "node_modules/.bin/vitest"
-    u.require(exe.is_file(), "workspace Vitest executable missing")
+    exe = vitest_executable(a.repo, a.workspace)
     env = {**os.environ, **SEMANTIC}
     log = turn / (a.label + "-runner.log")
     with log.open("w") as output:

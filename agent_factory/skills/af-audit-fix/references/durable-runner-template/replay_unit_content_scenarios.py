@@ -212,3 +212,59 @@ def sc_unit_content_formal_runner_rejects_diagnostic_context(e):
 
 
 SCENARIOS += [sc_unit_content_formal_runner_rejects_diagnostic_context]
+
+
+def sc_unit_content_hoisted_vitest_formal_cli(e):
+    """Actual CLI parser + subprocess execution; only host ownership is mocked."""
+    import os
+    import sys
+    from unittest.mock import patch
+    u, repo, git, old, new, compose = fixture(e)
+    runner = e.mod("unit_content_runner"); m = u.read(new)
+    turn = new.parent; job_path = Path(m["job"]["path"]); job = u.read(job_path)
+    script = turn / "formal.sh"; script.write_text("formal tier\n")
+    log = turn / "job.log"; log.write_text("registered active job\n")
+    job.update(script=str(script), log=str(log)); u.atomic(job_path, job)
+    # The root-hoisted install is the only launcher; workspace stays app/.
+    exe = repo / "node_modules/.bin/vitest"; exe.parent.mkdir(parents=True)
+    body = '''#!/usr/bin/env python3
+import json,pathlib,sys
+out=pathlib.Path(next(x.split('=',1)[1] for x in sys.argv if x.startswith('--outputFile=')))
+cwd=pathlib.Path.cwd();(out.parent/'actual-cwd.txt').write_text(str(cwd))
+rows=[{'fullName':x,'status':'passed'} for x in ['kept','fixed','new positive']]
+out.write_text(json.dumps({'numTotalTests':3,'numPassedTests':3,'testResults':[{'name':str(cwd/'a.test.ts'),'status':'passed','message':'','assertionResults':rows}]}))
+print('actual stub runner executed all three assertions')
+'''
+    exe.write_text(body); exe.chmod(0o755)
+    real_check = subprocess.check_output; real_read = Path.read_text
+    def host_check(cmd, *args, **kwargs):
+        if cmd[0] == "systemctl": return f'Id={job["unit"]}\nLoadState=loaded\nActiveState=active\n'.encode()
+        return real_check(cmd, *args, **kwargs)
+    def host_read(path, *args, **kwargs):
+        if str(path) == "/proc/self/cgroup": return f'0::/user.slice/{job["unit"]}\n'
+        return real_read(path, *args, **kwargs)
+    args = ["unit_content_runner.py", "run-corrected", "--repo", str(repo), "--sha", m["sha"], "--job", str(job_path),
+            "--gate", m["formal_gate"]["path"], "--gate-sha", m["sha"], "--workspace", "app", "--label", "hoisted-formal",
+            "--out", str(turn / "hoisted-manifest.json"), "--changed-file", "app/a.test.ts"]
+    with patch.dict(os.environ, {"DEBT_TURN_DIR": str(turn), "DEBT_ITEM": "final"}), patch.object(sys, "argv", args), \
+         patch.object(Path, "read_text", host_read), patch.object(subprocess, "check_output", host_check):
+        check(runner.main() == 0, "formal CLI refused the actual root-hoisted Vitest launcher")
+    check((turn / "actual-cwd.txt").read_text() == str(repo / "app"), "hoisted launcher changed the workspace cwd")
+    check(u.validate_manifest(turn / "hoisted-manifest.json", repo)[0]["source"] == "live", "actual corrected execution not sealed live")
+    # Workspace install takes precedence over the valid root launcher.
+    local = repo / "app/node_modules/.bin/vitest"; local.parent.mkdir(parents=True); local.write_text(body); local.chmod(0o755)
+    check(runner.vitest_executable(repo, "app") == local, "nearest workspace launcher lost precedence")
+    local.unlink(); exe.unlink()
+    outside = repo.parent / "node_modules/.bin/vitest"; outside.parent.mkdir(parents=True); outside.write_text(body); outside.chmod(0o755)
+    for workspace in ("app", "../outside"):
+        try: runner.vitest_executable(repo, workspace); raise AssertionError("outside/global fallback or workspace escape accepted")
+        except ValueError: pass
+    local.symlink_to(outside)
+    try: runner.vitest_executable(repo, "app"); raise AssertionError("launcher symlink escaped explicit repository")
+    except ValueError: pass
+    local.unlink(); local.symlink_to(repo / "absent")
+    try: runner.vitest_executable(repo, "app"); raise AssertionError("broken nearest launcher ignored")
+    except ValueError: pass
+
+
+SCENARIOS += [sc_unit_content_hoisted_vitest_formal_cli]
