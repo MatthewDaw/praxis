@@ -115,6 +115,14 @@ def dry_run_changes_nothing_and_young_branches_are_not_flagged():
 
 
 @test
+def symlinked_pin_is_not_a_stray_checkout():
+    root, bare = world(); wt = branch(bare, "pin/x", {"p": "p"})
+    (root / "pinlink").symlink_to(wt)
+    res = W.reap(cfg(root, bare, level="tick"))
+    assert not any("pinlink" in e for e in res.events), res.events
+
+
+@test
 def detached_scratch_checkout_keeps_its_commit_reachable():
     root, bare = world()
     sha = g("rev-parse", "main", cwd=bare); scratch = Path(tempfile.mkdtemp(prefix="s-")) / "w"

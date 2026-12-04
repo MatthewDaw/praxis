@@ -531,10 +531,10 @@ def reap(cfg, scan_unowned=True):
     # 3. unregistered checkouts (flag only: a stray tree is a human/doctor decision)
     if not (full or scan_unowned):
         return res
-    reg = {w["worktree"] for w in wts}
+    reg = {w["worktree"] for w in wts} | {os.path.realpath(w["worktree"]) for w in wts}
     for g in list(cfg.root.glob("*/.git")) + list(cfg.root.glob("*/*/.git")) + list(cfg.root.glob("shared/*/*/.git")):
         d = str(g.parent)
-        if d in reg or d == str(cfg.repo) or "node_modules" in d:
+        if d in reg or os.path.realpath(d) in reg or os.path.islink(d) or d == str(cfg.repo) or "node_modules" in d:
             continue
         if g.is_file() and str(cfg.repo) in g.read_text(errors="ignore"):
             res.add(f"STRAY unregistered worktree checkout: {d} (gitdir file points at the repository but it is not in worktree list)")
