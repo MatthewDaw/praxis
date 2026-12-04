@@ -12,6 +12,9 @@ For an audit-and-fix run, cleaning is built into the loop: see [clean-repair.md]
 trigger, the continuous cleanup lane `clean_repair.CleanupLane`, which reuses this campaign's chunk machinery, gate comparison and
 throughput rules). The doctor below is the shared one: [doctor-required.md](doctor-required.md).
 
+**Burning debt ratchets down fast: use [wave mode](wave-mode.md)** -- a mechanical phase (dead code, move-only file splits) and then
+waves of many file-disjoint Codex workers with ONE integration gate per wave and fast-forward landing, instead of one private full gate per chunk.
+
 ## Shape
 
 | Piece | What it does |
