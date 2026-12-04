@@ -894,5 +894,8 @@ SCENARIOS += _recheck_prompt_focus.SCENARIOS
 _lane_role=load(HERE,'replay_lane_role_scenarios')
 SCENARIOS += _lane_role.SCENARIOS
 
+_recheck_source_bindings=load(HERE,'replay_recheck_source_bindings_scenarios')
+SCENARIOS += _recheck_source_bindings.SCENARIOS
+
 if __name__ == "__main__":
     raise SystemExit(main())

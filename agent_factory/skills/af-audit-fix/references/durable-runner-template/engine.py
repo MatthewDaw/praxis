@@ -211,6 +211,7 @@ def with_model(argv, model):
 def add_dirs(cwd):
     """Writable roots beyond the working directory: the turn's own dirs, tool caches, and EVERY .git (workspace-write makes .git read-only)."""
     env = os.environ
+    source_ro = [Path(p).resolve() for p in env.get("AUDIT_SOURCE_READ_ONLY_PATHS", "").split(os.pathsep) if p]
     cand = [env.get(k) for k in ("AUDIT_TURN_DIR", "AUDIT_WT", "AUDIT_EVIDENCE_DIR", "AUDIT_CLAIMS_DIR", "AUDIT_TSC_SLOTS", "TMPDIR", "DEBT_TURN_DIR")]
     if env.get("AUDIT_TURN_DIR"):   # sandboxed launcher: HOME is the lane's private writable home
         cand.append(env.get("HOME"))
@@ -235,6 +236,8 @@ def add_dirs(cwd):
                     gits.append(str(g.resolve()))
     out, seen = [], set()
     for d in cand + gits:
+        if d and any(Path(d).resolve().is_relative_to(p) for p in source_ro):
+            continue  # Source and Git mounts are OS read-only; never ask Codex to create writable metadata there.
         if d and d not in seen and Path(d).is_dir() and Path(d).resolve() != Path(cwd).resolve():
             seen.add(d); out.append(d)
     return out
