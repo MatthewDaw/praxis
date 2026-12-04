@@ -812,6 +812,11 @@ SCENARIOS += _writer_preparation.SCENARIOS
 _native_positive = load(HERE, 'replay_native_positive_scenarios')
 SCENARIOS += _native_positive.SCENARIOS
 
+# Adversarial controls copy artifacts and reject writes outside their fixture root.
+_fixture_isolation = load(HERE, "replay_fixture_isolation_scenarios")
+SCENARIOS += _fixture_isolation.SCENARIOS
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bindir", default=str(HERE))
