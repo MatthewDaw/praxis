@@ -151,7 +151,7 @@ def check_cheap(tree,td):
         pending=json.loads(p.read_text())
         if pending.get('tree')==key and gate_order.TIERS.get(pending.get('tier'),0)<4: raise ValueError('cheap gate still pending')
     # Strict final gates cannot use tier skips/overrides as proof of cheap tiers.
-    if any(r.get('rc') not in (0,None) for r in rows): raise ValueError('failed current-source gate')
+    if any(gate_order.TIERS.get(r.get('tier'),0)<4 and r.get('rc') not in (0,None) for r in rows): raise ValueError('failed current-source gate')
     for tier in (1,2,3):
         if not any(gate_order.TIERS.get(r.get('tier'))==tier and r.get('rc')==0 and not r.get('skipped') and not r.get('override') for r in rows): raise ValueError('cheap tiers must pass first')
 

@@ -1,5 +1,5 @@
 """Exact-source pending final gate overlaps one isolated normal audit lane; no host units."""
-import argparse,fcntl,json,subprocess,types
+import argparse,fcntl,json,subprocess,types,tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -145,4 +145,82 @@ def sc_cold_prepare_sparse_hardlinks(e):
      target3=root/'canonical';C.checkout(repo,target3,sha,'project');assert C.link_dependencies(source,target3/'project')==2,'canonical installed lock receipt refused'
      assert (target3/'project/node_modules/package.js').stat().st_ino==(nm/'package.js').stat().st_ino
 
-SCENARIOS=[sc_cold_prepare_sparse_hardlinks,sc_worker_memory_cap,sc_early_overlap_normal_tick_activation,sc_early_overlap_real_attached_publication,sc_early_overlap_shared_holds_and_driver_hook]
+
+def sc_early_failed_resources(e):
+    R,E,F,B,G=(e.mod(n) for n in ('early_resources','early_audit','final_browser','base_cache','gate_compare'))
+    sha='a'*40
+
+    def scenario(bad=None):
+     with tempfile.TemporaryDirectory() as temp:
+      root=Path(temp);sh=root/'shared';sh.mkdir();td=root/'turn';(td/'jobs').mkdir(parents=True);run=td/'full';run.mkdir();(root/'campaign').mkdir();(sh/'ops-notes.md').write_text('')
+      def put(p,d):p.write_text(json.dumps(d))
+      units={'4':'job-final-four.service','5':'job-final-five.service'};parent='job-final-parent.service'
+      d=dict(phase='active',sha=sha,tree=str(root/'tree'),turn_dir=str(td),parent_unit=parent,audit_unit='audit-early7.service')
+      put(sh/'early-audit-overlap.json',d);queue=dict(id='debt-final-gate-'+sha,required=True,status='running',sha=sha,evidence=[]);(sh/'consolidation-queue.jsonl').write_text(json.dumps(queue)+'\n')
+      reservations={'lanes':{n:{'owner':'debt agents'} for n in ['2','3','4','5','8']}};put(sh/'lane-reservations.json',reservations)
+      lease=dict(d,owner='final-gate',lanes=units,readiness={n:str(run/('lane'+n+'-ready.json')) for n in units});put(sh/'final-browser-leases.json',lease)
+      for i,unit in enumerate([parent,*units.values()]):
+       log=td/(str(i)+'.log');log.write_text('actual collection\nEXIT='+('1' if unit==parent else '0')+'\n');put(td/'jobs'/(str(i)+'.json'),dict(unit=unit,turn_dir=str(td),log=str(log)))
+      put(root/'campaign/state.json',{'items':{'final-gate':{'turns':[{'unit':'owner-final-1','outcome':'waiting'}]}}})
+      listed={'suites':[{'title':'','specs':[{'file':name,'title':'case','tests':[{'projectName':'desktop','expectedStatus':'passed'}]} for name in ['a.spec.ts','b.spec.ts']]}]};put(run/'fresh-list.json',listed);expected=F.census(listed)
+      plan={k:lease[k] for k in ('sha','tree','turn_dir','parent_unit','lanes')};plan.update(files={'4':['e2e/safety-net/specs/a.spec.ts'],'5':['e2e/safety-net/specs/b.spec.ts']},expected_cases=2);put(run/'plan.json',plan)
+      for n,key in zip(units,expected):
+       p=run/('lane'+n+'-results.json');put(p,{key:'passed' if n=='4' else 'failed'});put(Path(str(p)+'.meta.json'),dict(sha=sha,fingerprint='fingerprint',complete=True))
+      cfg=dict(browser_lanes=['4','5'],campaign_dir='campaign',job_prefix='job-final-',model_prefix='owner-final-',browser_stack_units={'4':'audit-lane4.service','5':'audit-lane5.service'},normal_gate_units=['audit-gate.service'])
+      def state(unit):return 'active' if bad=='live-parent' and unit==parent or bad=='live-child' and unit==units['5'] else 'unknown' if bad=='unknown' and unit==parent else 'active' if bad=='live-stack' and unit=='audit-lane4.service' else 'inactive'
+      if bad=='missing':(run/'lane5-results.json').write_text('{}')
+      if bad=='foreign-meta':put(run/'lane5-results.json.meta.json',dict(sha='b'*40,fingerprint='fingerprint',complete=True))
+      if bad=='partial':put(run/'lane5-results.json.meta.json',dict(sha=sha,fingerprint='fingerprint',complete=False))
+      if bad=='model':put(root/'campaign/state.json',{'items':{'final-gate':{'turns':[{'unit':'owner-final-1','outcome':'running'}]}}})
+      if bad=='positive-skip':
+       key=list(expected)[1];put(run/'lane5-results.json',{key:'skipped'})
+      if bad=='no-terminal':(td/'0.log').write_text('still no terminal receipt')
+      if bad=='restoration':(root/'lanes/4/debt-saved').mkdir(parents=True)
+      if bad=='foreign-reservation':reservations['lanes']['4']['owner']='foreign';put(sh/'lane-reservations.json',reservations)
+      before=(sh/'lane-reservations.json').read_bytes();qbefore=(sh/'consolidation-queue.jsonl').read_bytes()
+      with patch.object(E,'validate',return_value=d),patch.object(F,'unit_state',side_effect=state),patch.object(B,'fingerprint',return_value='fingerprint'):
+       try:out=R.retire(root,d,cfg,lambda:{'active':{'2':{},'3':{}},'protected':{'2','3'},'errors':[]},campaign_locked=True)
+       except (OSError,ValueError,KeyError):
+        assert bad not in (None,'positive-skip'),bad;assert (sh/'lane-reservations.json').read_bytes()==before;return
+      assert (sh/'consolidation-queue.jsonl').read_bytes()==qbefore,'required final gate changed'
+      if bad in ('live-parent','live-child','unknown'):
+       assert out['phase']=='waiting' and (sh/'lane-reservations.json').read_bytes()==before;return
+      assert bad in (None,'positive-skip'),bad
+      assert out['phase']=='retired' and out['full_cases']==2 and out['required_final_pending'] is True
+      assert set(R.read(sh/'lane-reservations.json')['lanes'])=={'2','3','8'}
+      assert R.read(sh/'early-audit-overlap.json')['phase']=='active' and R.continuation_hold(root)
+      assert not e.mod('campaign_core').final_continuation_allowed(root),'retired final owner can reclaim lanes/resume'
+      assert out['positive_skips']==(1 if bad=='positive-skip' else 0),'positive skip hidden'
+    for bad in [None,'positive-skip','live-parent','live-child','unknown','live-stack','missing','foreign-meta','partial','model','no-terminal','restoration','foreign-reservation']:scenario(bad)
+
+def sc_early_cheap_failure_separation(e):
+    F,G=(e.mod(n) for n in ('final_browser','gate_order'))
+    with tempfile.TemporaryDirectory() as temp:
+     root=Path(temp);rows=[{'tier':tier,'rc':0} for tier in ('typecheck','unit','debt')]+[{'tier':'browser','rc':1}]
+     with patch.object(G,'tree_key',return_value='key'),patch.object(G,'rows',return_value=[]),patch.object(G,'latest_by_name',return_value=rows):
+      F.check_cheap(root,root)
+      for tier in ['typecheck','unit','debt']:
+       for row in rows:
+        if row['tier']==tier:row['rc']=1
+       try:F.check_cheap(root,root)
+       except ValueError:pass
+       else:raise AssertionError('cheap failure ignored')
+       for row in rows:
+        if row['tier']==tier:row['rc']=0
+
+def sc_early_stream_accepted_results(e):
+    S,E=(e.mod(n) for n in ('early_stream','early_audit'))
+    with tempfile.TemporaryDirectory() as temp:
+     root=Path(temp);(root/'shared').mkdir();p=root/'shared/early-audit-overlap.json'
+     with patch.object(E,'validate') as valid,patch.object(E,'config',return_value={'result_sync_argv':['normal-sync','--final-sync']}),patch.object(S.subprocess,'run') as run:
+      assert not S.once(root);assert not run.called
+      p.write_text(json.dumps({'phase':'released'}));assert not S.once(root);assert not run.called
+      p.write_text(json.dumps({'phase':'active'}));assert S.once(root);valid.assert_called_once_with(root,{'phase':'active'},source=False)
+      assert run.call_args.args[0]==['normal-sync','--final-sync'];assert run.call_args.kwargs['timeout']==300
+      valid.side_effect=ValueError('source obligation missing');run.reset_mock()
+      try:S.once(root)
+      except ValueError:pass
+      else:raise AssertionError('invalid source streamed')
+      assert not run.called
+
+SCENARIOS=[sc_early_failed_resources,sc_early_cheap_failure_separation,sc_early_stream_accepted_results,sc_cold_prepare_sparse_hardlinks,sc_worker_memory_cap,sc_early_overlap_normal_tick_activation,sc_early_overlap_real_attached_publication,sc_early_overlap_shared_holds_and_driver_hook]

@@ -570,6 +570,15 @@ def recovery_lane_handoff(reservations: dict, leases: dict, live_units, *, censu
             "owned_units": sorted(owned), "orphan_units": sorted(live - owned)}
 
 
+def final_continuation_allowed(root):
+    """Required guard before final ready-items, lane selection and ordinary resume.
+    A retired failing gate stays required/pending while normal repair owns lanes.
+    Call under the same serialized campaign lock as drive_early_overlap.
+    """
+    import early_resources
+    return not early_resources.continuation_hold(root)
+
+
 def final_browser_lane_holders(root, state, exact_unit_state):
     """Merge these holders into BOTH driver admission and idle reaping.
 

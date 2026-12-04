@@ -67,7 +67,7 @@ def authorization(root,sha,tree,td=None):
  p=Path(root)/'shared/early-audit-overlap.json'
  if not p.exists():return False
  data=read(p)
- if data.get('phase')=='released':return False
+ if data.get('phase')=='released' or data.get('browser_retirement',{}).get('phase') in ('prepared','retired'):return False
  data=validate(root,data)
  if data['sha']!=sha or Path(data['tree']).resolve()!=Path(tree).resolve() or (td is not None and Path(data['turn_dir']).resolve()!=Path(td).resolve()):raise ValueError('early overlap source/turn differs')
  return True
@@ -215,9 +215,26 @@ def drive(root,*,dry=False,campaign_locked=False):
    if dry:return {'phase':'armed','why':'dry run; admission not executed'}
    activate(root,campaign_locked=campaign_locked)
   import final_browser
-  live=final_browser.unit_state(config(root)['audit_unit'])
+  cfg=config(root)
+  if not dry and data['phase']=='active':
+   if cfg.get('result_stream_unit'):ensure_stream(root,cfg)
+   if cfg.get('retire_failed_browser_resources') is True:
+    import early_resources
+    early_resources.retire(root,data,cfg,_adapter(root,cfg).recovery_leases,campaign_locked=campaign_locked)
+  live=final_browser.unit_state(cfg['audit_unit'])
   return {'phase':'active' if live=='active' else 'not-ready','why':'normal audit worker census: '+live}
  except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:return {'phase':'not-ready','why':str(exc)[:400]}
+def ensure_stream(root,cfg):
+ import final_browser
+ unit=cfg['result_stream_unit']
+ if not re.fullmatch(r'[A-Za-z0-9_.@-]+\.service',unit):raise ValueError('invalid declared result stream unit')
+ state=final_browser.unit_state(unit)
+ if state=='active':return
+ if state!='inactive':raise ValueError('result stream census unknown')
+ host=os.environ.get('AUDIT_HOST_MANAGER','')
+ cmd=['systemd-run','--user']+(['--machine='+host] if host else [])+['--unit='+unit.removesuffix('.service'),'--collect','-p','MemoryMax=900M','-p','RuntimeMaxSec=21600','python3',str(Path(__file__).with_name('early_stream.py')),str(root)]
+ if subprocess.run(cmd,capture_output=True,text=True).returncode:raise ValueError('result stream launch failed')
+
 def worker(root):
  root=Path(root);cfg=config(root);adapter=_adapter(root,cfg);until=time.time()+21000
  while time.time()<until:
