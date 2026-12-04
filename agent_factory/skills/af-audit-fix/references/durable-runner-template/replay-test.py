@@ -774,6 +774,9 @@ SCENARIOS += _streamed_gates.SCENARIOS
 _lane_handoff = load(HERE, "replay_lane_handoff_scenarios")
 SCENARIOS += _lane_handoff.SCENARIOS
 
+_unit_content = load(HERE, "replay_unit_content_scenarios")
+SCENARIOS += _unit_content.SCENARIOS
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
