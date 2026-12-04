@@ -113,5 +113,15 @@ def sc_browser_content_unit_exclusion_cannot_change_runtime(e):
                 assert result['source']['reused_files']==['e2e/specs/a.spec.ts']
 
 
-SCENARIOS=[sc_browser_content_test_helper_dependency_and_provenance,
+
+
+def sc_browser_fingerprint_exact_legacy_key_proof(e):
+    import io,unittest
+    e.mod('browser_fingerprint')
+    tests=e.mod('test_browser_fingerprint')
+    output=io.StringIO()
+    result=unittest.TextTestRunner(stream=output,verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(tests.FingerprintTests))
+    assert result.testsRun==9 and result.wasSuccessful(),output.getvalue()
+
+SCENARIOS=[sc_browser_fingerprint_exact_legacy_key_proof,sc_browser_content_test_helper_dependency_and_provenance,
            sc_browser_content_unit_exclusion_cannot_change_runtime]
