@@ -879,5 +879,9 @@ def main() -> int:
     return 0
 
 
+
+_publication_boundary=load(HERE,'replay_publication_boundary_scenarios')
+SCENARIOS += _publication_boundary.SCENARIOS
+
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -176,8 +176,22 @@ def validate(root,path,run=None,publication=False,state=None):
   need(git(root,'rev-parse',cfg['target_branch'])==d['publication_base_sha'],'publication CAS base moved')
   need(git(root,'-C',d['aggregate_tree'],'rev-parse','HEAD')==new,'aggregate tree drift')
   need(not git(root,'-C',d['aggregate_tree'],'status','--porcelain'),'aggregate tree dirty')
-  fr=read(root/'shared/final-recheck.json');need(fr.get('phase')=='fix' and isinstance(fr.get('windows'),dict) and not any(fr['windows'].values()),'audit is not at a safe source boundary')
+  need(safe_publication_boundary(root,new),'audit is not at a safe source boundary')
  return d,oq,nq,failed,expected
+
+def safe_publication_boundary(root,sha):
+ """Only idle FIX or proven immutable windows on this exact candidate."""
+ try:
+  root=Path(root).resolve();fr=read(root/'shared/final-recheck.json')
+  if fr.get('phase')=='fix' and isinstance(fr.get('windows'),dict) and not any(fr['windows'].values()):return True
+  need(re.fullmatch('[a-f0-9]{40}',sha or ''),'exact candidate absent')
+  import importlib.util
+  cfg=configuration(root);relative=cfg.get('pipeline_dir','bin')
+  need(relative and not Path(relative).is_absolute() and '..' not in Path(relative).parts,'invalid pipeline directory')
+  path=root/relative/'prepublication_audit.py';spec=importlib.util.spec_from_file_location('_repair_candidate_boundary',path)
+  module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+  return module.publication_compatible(root,sha) is True
+ except (OSError,ValueError,KeyError,TypeError,AttributeError,ImportError,subprocess.SubprocessError):return False
 
 def publication_ready(root,run,state=None):
  try:

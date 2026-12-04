@@ -34,7 +34,7 @@ def plan(root,run,input_path,*,source_validator,state,rows_override=None,request
  job=R.obj(root,critical['job']);R.need(Path(job.get('turn_dir','')).resolve()==td and job.get('unit','').startswith(cfg['area_job_prefix']+manifest['job_item']+'-') and job.get('unit','').endswith('.service') and state(job['unit'])=='inactive','aggregate critical native job unregistered/live/foreign')
  R.need(Path(critical['job']['path']).resolve().parent==td/'jobs' and Path(job['script']).resolve()==R.artifact(root,critical['script'])[0] and Path(job['log']).resolve()==R.artifact(root,critical['log'])[0],'aggregate critical job/script/log lineage differs')
  R.need(R.artifact(root,critical['log'])[1].decode().rstrip().endswith('EXIT=0'),'aggregate critical job not terminal positive')
- fr=R.read(root/'shared/final-recheck.json');R.need(fr.get('phase')=='fix' and isinstance(fr.get('windows'),dict) and not any(fr['windows'].values()),'normal safe publication boundary unavailable')
+ R.need(R.safe_publication_boundary(root,sha),'normal safe publication boundary unavailable')
  rows=rows_override if rows_override is not None else R.queue(root);old=rows[cfg['queue_prefix']+facts['sha']];newid=cfg['queue_prefix']+sha;R.need(newid not in rows and not old.get('repair_transition') and old.get('status')!='done','existing final transition/duplicate corrected obligation')
  return dict(input=ref(input_path),old_sha=facts['sha'],aggregate_sha=sha,publication_base_sha=base,aggregate_tree=str(tree),aggregate_turn_dir=str(td),source_request=req,old_row=old,gate_receipts=receipts,expected=R.obj(root,prep['old_final']['list']),preparation=prep,failed_test_ids=facts['failed_test_ids'],unreported_ids=facts['unreported_ids'])
 def install(root,run,input_path,*,source_validator,state):
