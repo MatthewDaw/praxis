@@ -266,7 +266,12 @@ class Runner:
                 self.p.mark_recheck_warmup(lane, int(self.cfg["extra_lane_stack_mb"]), float(self.cfg["extra_lane_warmup_s"]))
         size = max(int(w["min"]), min(int(w["max"]), -(-len(cases) // len(lanes))))
         merged = {"verdicts": {}, "stalled": {}}
-        pending = [cases[i:i + size] for i in range(0, len(cases), size)]
+        if self.p.final().get("mode")=="rounds" and self.p.final().get("phase")=="sweep":
+            import sweep_units
+            unit_by_case={case:str(unit) for unit,members in self.units().items() for case in members}
+            pending=sweep_units.partition(cases,unit_by_case,size,int(w["max"]))
+        else:
+            pending = [cases[i:i + size] for i in range(0, len(cases), size)]
 
         def lane_loop(lane):
             while True:

@@ -883,5 +883,8 @@ def main() -> int:
 _publication_boundary=load(HERE,'replay_publication_boundary_scenarios')
 SCENARIOS += _publication_boundary.SCENARIOS
 
+_sweep_units=load(HERE,'replay_sweep_units_scenarios')
+SCENARIOS += _sweep_units.SCENARIOS
+
 if __name__ == "__main__":
     raise SystemExit(main())
