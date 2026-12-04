@@ -200,7 +200,7 @@ def activate(root,*,campaign_locked=False):
    atomic(root/'shared/reverify-held.json',dict(ts=time.time(),tip=data['sha'],by='explicit early overlap authorization',resample_carried=0))
    data.update(phase='active',activated_ts=time.time(),backup=str(backup));atomic(marker,data)
    atomic(root/'shared/lane-reservations.json',dict(reservations,lanes={k:v for k,v in lanes.items() if k!=cfg['audit_lane']}));os.replace(pause,backup/'deliberate-pause.lifted.json')
-  host=os.environ.get('AUDIT_HOST_MANAGER','');command=['systemd-run','--user']+(['--machine='+host] if host else [])+['--unit='+cfg['audit_unit'].removesuffix('.service'),'--collect','-p','MemoryMax=900M','-p','RuntimeMaxSec=21600','-p','Nice=5','python3',str(Path(__file__)), '--root',str(root),'worker']
+  host=os.environ.get('AUDIT_HOST_MANAGER','');command=['systemd-run','--user']+(['--machine='+host] if host else [])+['--unit='+cfg['audit_unit'].removesuffix('.service'),'--collect','-p','MemoryMax=4G','-p','RuntimeMaxSec=21600','-p','Nice=5','python3',str(Path(__file__)), '--root',str(root),'worker']
   if subprocess.run(command,capture_output=True,text=True).returncode:raise ValueError('normal selected audit worker launch failed; pending ownership retained')
  return data
 def drive(root,*,dry=False,campaign_locked=False):

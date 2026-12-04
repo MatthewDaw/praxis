@@ -15,9 +15,10 @@ def setup(root):
 def sc_early_overlap_normal_tick_activation(e):
     E,F,bc,go=(e.mod(n) for n in ('early_audit','final_browser','base_cache','gate_order'));sha='a'*40
     for mode in ('good','source','third-browser','memory','unknown-lane','queue-loss','cheap-failed','warming','partial-warm'):
-        root=e.tmp/mode;cfg,adapter=setup(root);td=root/'turn';launched=[False]
+        root=e.tmp/mode;cfg,adapter=setup(root);td=root/'turn';launched=[False];commands=[]
         args=argparse.Namespace(tree=str(root/'tree'),sha=sha,turn_dir=str(td),parent_step='parent',landing_from=None)
         def run(cmd,**kw):
+            commands.append(cmd)
             if cmd[0]=='systemd-run':launched[0]=True
             return subprocess.CompletedProcess(cmd,0,'','')
         def state(unit):
@@ -41,6 +42,7 @@ def sc_early_overlap_normal_tick_activation(e):
                     fcntl.flock(held,fcntl.LOCK_EX);out=E.drive(root,campaign_locked=True)
             if mode=='good':
                 assert out['phase']=='active' and launched[0] and not (root/'shared/deliberate-pause.json').exists(),out
+                assert any('MemoryMax=4G' in cmd for cmd in commands if cmd[0]=='systemd-run'), 'cold checkout/provisioning needs the normal bounded 4G worker budget'
                 assert set(E.read(root/'shared/lane-reservations.json')['lanes'])=={'2','3','4','5'}
                 assert E.work_hold(root),'writers/gates lost repair-stack hold'
                 assert E.read(root/'shared/reverify-held.json')['resample_carried']==0
@@ -89,4 +91,58 @@ def sc_early_overlap_shared_holds_and_driver_hook(e):
     with patch.object(F,'protected',return_value={'protected':{'4','5'},'errors':[]}),patch.object(E,'protected',return_value={'protected':{'7'},'errors':[]}):assert set(K.final_browser_lane_holders(root,{},lambda unit:'active'))=={'4','5','7'}
     assert not all(ok for _,ok in K.resume_checks({'early_audit_errors':['unknown']}))
 
-SCENARIOS=[sc_early_overlap_normal_tick_activation,sc_early_overlap_real_attached_publication,sc_early_overlap_shared_holds_and_driver_hook]
+def sc_worker_memory_cap(e):
+    W,E=e.mod("worker_memory"),e.mod("efficiency")
+    def assert_check(value,reason):
+        assert value,reason
+    declaration=dict(unit='audit-early7.service',sha='a'*40,started=1000)
+    show='Id=audit-early7.service\nActiveState=active\nMemoryCurrent=943611904\nMemoryMax=943718400\n'
+    status='git -C /project/repo.git worktree add -q --detach /project/recheck/source source'
+    row=W.parse_observation(show,status,declaration,1100,9000)
+    assert_check(row and row['task']=='checkout','actual cold checkout not recognized')
+    data=dict(turns=[],chunks=[],ledger=[],logs=[],capacity=[],engine=[],lanes={},worker_memory=[row])
+    assert_check(any('WORKER_MEMORY_CAP' in f for f in E.analyze(data,3600,1101)['flags']),'capped cold setup not flagged')
+    assert_check(len(W.capped([row,row],0,1101))==1,'worker observations counted twice')
+    for changes in [dict(active=False),dict(task=None),dict(memory_current=100),dict(memory_max=2**63),dict(host_mb=6499),dict(elapsed_s=59),dict(ts=1200),dict(unit='bad unit')]:
+        assert_check(not W.capped([dict(row,**changes)],0,1101),'inactive/unmeasured/uncapped/low-host/young/future/invalid worker flagged')
+    assert_check(not W.parse_observation(show.replace('audit-early7.service','foreign.service'),status,declaration,1100,9000),'foreign unit accepted')
+    assert_check(W.parse_observation(show,'normal-browser',declaration,1100,9000)['task'] is None,'browser mislabeled cold setup')
+    assert_check(not W.parse_observation(show.replace('943718400','infinity'),status,declaration,1100,9000),'unbounded worker accepted')
+    copy=W.parse_observation(show,'cp -a /source/node_modules /target/node_modules',declaration,1100,0)
+    assert_check(len(W.dependency_copies([copy,copy],0,1101))==1,'actual full module copy missed or counted twice')
+    data['worker_memory']=[copy]
+    assert_check(any('DEPENDENCY_COPY' in f for f in E.analyze(data,3600,1101)['flags']),'full module copy not flagged')
+    assert_check(not W.dependency_copies([dict(copy,task=None)],0,1101),'hardlink or unrelated copy flagged')
+
+
+def sc_cold_prepare_sparse_hardlinks(e):
+    import tempfile
+    C=e.mod("cold_prepare")
+    with tempfile.TemporaryDirectory() as t:
+     root=Path(t);repo=root/'repo';repo.mkdir()
+     def git(*args):return subprocess.check_output(['git','-C',str(repo),*args],text=True).strip()
+     git('init','-q');git('config','user.name','Test');git('config','user.email','test@local')
+     (repo/'project').mkdir();(repo/'project/package-lock.json').write_text('{}');(repo/'project/app').mkdir();(repo/'project/app/index.ts').write_text('export {}')
+     (repo/'unrelated').mkdir();(repo/'unrelated/large.bin').write_bytes(b'retained source not needed by cold stack');(repo/'.gitignore').write_text('node_modules/\n');git('add','.');git('commit','-qm','source');sha=git('rev-parse','HEAD')
+     source=repo/'project';nm=source/'node_modules';nm.mkdir();(nm/'package.js').write_text('installed');(nm/'.audit-deps-lock').write_text(git('hash-object','project/package-lock.json'))
+     nested=source/'app/node_modules';nested.mkdir();(nested/'workspace.js').write_text('installed nested')
+     target=root/'prepared';C.checkout(repo,target,sha,'project')
+     assert (target/'project/app/index.ts').read_text()=='export {}' and not (target/'unrelated').exists(),'cold checkout materialized foreign project'
+     assert C.link_dependencies(source,target/'project')==2
+     assert (target/'project/node_modules/package.js').stat().st_ino==(nm/'package.js').stat().st_ino,'full dependency copy happened'
+     assert (target/'project/app/node_modules/workspace.js').stat().st_ino==(nested/'workspace.js').stat().st_ino
+     assert not git('status','--porcelain'),'source content changed'
+     C.checkout(repo,target,sha,'project')
+     try:C.link_dependencies(source,target/'project')
+     except ValueError:pass
+     else:raise AssertionError('partial dependency tree silently overwritten')
+     target2=root/'mismatch';C.checkout(repo,target2,sha,'project');(nm/'.audit-deps-lock').write_text('wrong')
+     try:C.link_dependencies(source,target2/'project')
+     except ValueError:pass
+     else:raise AssertionError('mismatched installed dependencies accepted')
+     assert not (target2/'project/node_modules').exists(),'failed provenance wrote dependencies'
+     (nm/'.audit-deps-lock').write_text(git('hash-object','project/package-lock.json'));(nm/'.audit-deps-lock').rename(nm/'.debt-canon-lock')
+     target3=root/'canonical';C.checkout(repo,target3,sha,'project');assert C.link_dependencies(source,target3/'project')==2,'canonical installed lock receipt refused'
+     assert (target3/'project/node_modules/package.js').stat().st_ino==(nm/'package.js').stat().st_ino
+
+SCENARIOS=[sc_cold_prepare_sparse_hardlinks,sc_worker_memory_cap,sc_early_overlap_normal_tick_activation,sc_early_overlap_real_attached_publication,sc_early_overlap_shared_holds_and_driver_hook]

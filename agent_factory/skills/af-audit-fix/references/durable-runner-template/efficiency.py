@@ -32,9 +32,10 @@ FLAG rules (add a rule here whenever the owner or coordinator finds an obvious s
   QUEUED_SCOPE      an overlap wait comes only from future follow-up anchors                 -> active-scope
   ORPHAN_GATE       a capped model released an item while its host gates still run            -> retain-job-ownership
   BROWSER_SERIAL    collected large final suite uses one worker without disjoint shards     -> disjoint-final-lanes
+  WORKER_MEMORY_CAP declared cold setup at its finite worker cap with host headroom -> worker-resource-budget
   DEADLOCK          fresh idle planner blocked by parked unresolved dependencies              -> durable-audit-handoff
 Each FLAG line: `FLAG <RULE> [<window>] <subject>: <numbers> -> fix: <category>`."""
-import collections, json, os, re, statistics, sys, time
+import collections, json, os, re, statistics, subprocess, sys, time
 from pathlib import Path
 
 GATE_TIERS = (("typecheck", re.compile(r"type-?check|\btsc\b", re.I)),
@@ -249,6 +250,20 @@ def orphan_gates(K, st):
     return out
 
 
+def managed_worker_memory(K, stamp):
+    import worker_memory
+    try:
+        import early_audit
+        root=Path(getattr(K,'A',K.SH.parent));cfg=early_audit.config(root)
+        d=json.loads((K.SH/'early-audit-overlap.json').read_text())
+        if d.get('phase')!='active' or d.get('audit_unit')!=cfg['audit_unit']:return []
+        early_audit.validate(root,d,source=False)
+        host=os.environ.get('AUDIT_HOST_MANAGER','')
+        manager=('--machine='+host,) if host else ()
+        return worker_memory.collect(root,dict(unit=cfg['audit_unit'],sha=d['sha'],started=d['activated_ts']),stamp,manager)
+    except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):return []
+
+
 def gather(K, since):
     st = K.load_state()
     turns, chunks = [], []
@@ -275,7 +290,7 @@ def gather(K, since):
     capacity = [r for r in read_jsonl(K.C / "capacity.jsonl") if float(r.get("ts") or 0) >= since]
     engine = [r for r in read_jsonl(K.SH / "engine/events.jsonl") if float(r.get("ts") or 0) >= since]
     queued_scope, orphan = queued_scope_waits(K, st, logs), orphan_gates(K, st)
-    return {"browser_serial": browser_serial(st, since, time.time()), "campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
+    return {"worker_memory": managed_worker_memory(K,time.time()), "browser_serial": browser_serial(st, since, time.time()), "campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
             "conc": list(K.CONCURRENCY), "state_conc": st.get("concurrency"), "lanes": {"reserved": list(K.RESERVED_LANES), "held": sorted(K.lane_holders(st))}}
 
 
@@ -336,6 +351,13 @@ def analyze(d, window_s, now):
     rep = {"window_h": window_s / 3600.0, "by_item": {}, "by_kind": {}, "flags": [], "notes": []}
     wl = f"{window_s / 3600:g}h"
     flags = rep["flags"]
+    import worker_memory
+    rep['dependency_copies']=worker_memory.dependency_copies(d.get('worker_memory',[]),since,now)
+    for row in rep['dependency_copies']:
+        flags.append(f"FLAG DEPENDENCY_COPY [{wl}] {row['unit']}: full installed dependency copy in source-bound cold setup after {row['elapsed_s']}s -> fix: sparse-hardlinked-preparation (exact installed-lock provenance, sparse project checkout and same-filesystem hardlinks; archive partial setup, no full-copy fallback)")
+    rep['worker_memory_caps']=worker_memory.capped(d.get('worker_memory',[]),since,now)
+    for row in rep['worker_memory_caps']:
+        flags.append(f"FLAG WORKER_MEMORY_CAP [{wl}] {row['unit']}: {row['task']} at {row['memory_current']//2**20}/{row['memory_max']//2**20}MiB after {row['elapsed_s']}s with {row['host_mb']}MiB host available -> fix: worker-resource-budget (preserve source/window/locks and admission floor; bounded owned-unit resource correction, no restart)")
     rep["browser_serial"] = d.get("browser_serial", [])
     for row in rep["browser_serial"]:
         flags.append(f"FLAG BROWSER_SERIAL [{wl}] final-gate: {row['cases']} collected cases/{row['positive']} positive in {row['files']} files, {row['workers']} worker, {row['observed_browser_seconds']}s recorded browser work -> fix: disjoint-final-lanes (same frozen source, independent fixtures, exact union; cheap tiers first)")

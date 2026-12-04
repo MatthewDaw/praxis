@@ -97,3 +97,7 @@ A FIXED entry carries a `praxis:` line, always. OK only if work landed since the
   retained lane under the actual nonblocking audit lane lock, with fresh source/required-ID/owner proof and inactive selected
   audit workers/stack and empty window. Preserve other owners. Busy or unknown state is typed wait75 with read-only retry,
   not a permanent launch failure or permission to start another model; no worktree or registry changes precede safe admission.
+
+WORKER_MEMORY_CAP: declared cold checkout/provisioning near its finite cgroup budget requires actual host headroom, source-bound ownership and preserving the active window/lock. Correct only the authorized owned unit resource budget; unknown/foreign observations authorize no action and host admission floors remain.
+
+DEPENDENCY_COPY: a declared managed cold setup using full node_modules copies is prohibited waste. Preserve exact source and failed setup; archive partial materialization, then use sparse project checkout and lock-matched hardlinks on the same filesystem. Never copy all dependencies as a fallback.
