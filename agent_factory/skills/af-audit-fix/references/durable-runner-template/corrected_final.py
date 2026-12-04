@@ -8,6 +8,9 @@ import final_repair as R
 CAP=6*1024**3
 
 def ownership(root,spec,*,state,require_lease=True,require_active=True,allow_completed=False):
+ if spec.get('prepublication') is True:
+  import corrected_prepublication as P
+  return P.ownership(root,spec,state=state,require_lease=require_lease,require_active=require_active,allow_completed=allow_completed)
  root=Path(root).resolve();cfg=R.configuration(root)
  R.need(spec.get('schema')==1 and spec.get('owner_authorized') is True,'explicit corrected final authority required')
  R.need(spec.get('lane')=='5' and spec.get('batch_files')==4 and spec.get('memory_max_bytes')==CAP,'sole5 bounded6G/fourfile contract required')
@@ -18,11 +21,11 @@ def ownership(root,spec,*,state,require_lease=True,require_active=True,allow_com
  R.need(state(unit) in (('active',) if require_active else ('active','inactive')),'new normal final job ownership unknown')
  transition,_=R.artifact(root,spec['transition']);d,old,q,_,expected_old=R.validate(root,transition,state=state)
  R.need(spec['sha']==d['aggregate_sha']==q['sha'] and (q.get('status') in ('queued','running') or allow_completed and q.get('status')=='done' and R.retained_obligation_closed(root,old,state=state)) and q.get('required') is True and spec.get('queue_id')==q['id'],'exact pending required corrected final differs')
- item=R.read(root/cfg['campaign_dir']/'state.json')['items']['final-gate'];R.need(str(item.get('lane'))=='5' and item.get('status')!='done','normal driver must explicitly assign final-gate lane5')
+ item=R.read(root/cfg['campaign_dir']/'state.json')['items']['final-gate'];R.need(str(item.get('lane'))=='5' and (item.get('status')!='done' or allow_completed and q.get('status')=='done'),'normal driver must explicitly assign final-gate lane5')
  R.need(R.git(root,'rev-parse',item['branch'])==spec['sha'],'normal owning branch differs from corrected final')
  if require_lease:
   lease=R.read(root/'shared/corrected-final-lease.json');R.need(all(lease.get(k)==spec.get(k) for k in ['sha','tree','turn_dir','unit','lane','queue_id']),'corrected final lease/source differs')
-  reservation=R.read(root/'shared/lane-reservations.json')['lanes'].get('5',{});R.need(reservation.get('recovery_unit')==unit and reservation.get('item')=='final-gate','sole5 reservation is not this exact final owner')
+  reservation=R.read(root/'shared/lane-reservations.json')['lanes'].get('5',{});R.need((reservation.get('recovery_unit')==unit and reservation.get('item')=='final-gate') or allow_completed and q.get('status')=='done','sole5 reservation is not this exact final owner')
  F,G=R.modules(root);project=tree/cfg['project_dir'];spec_dir=cfg['browser_spec_dir'];R.need(not Path(cfg['project_dir']).is_absolute() and '..' not in Path(cfg['project_dir']).parts and spec_dir and not Path(spec_dir).is_absolute() and '..' not in Path(spec_dir).parts,'invalid project/spec configuration');expected=F.census(R.obj(root,spec['list']));files=R.artifact(root,spec['specs'])[1].decode().splitlines()
  R.need(files and len(files)==len(set(files)),'empty/duplicate full source selectors')
  R.need(set(expected_old)<=set(expected) and all(expected_old[k]!='passed' or expected[k]=='passed' for k in expected_old),'corrected full selection omitted/weakened original census')
@@ -51,7 +54,11 @@ def authorization(root,sha,tree,turn_dir,*,state=None):
   root=Path(root).resolve();F,_=R.modules(root);state=state or F.unit_state;approval,spec=authority(root)
   R.need(spec['sha']==sha and Path(spec['tree']).resolve()==Path(tree).resolve() and Path(spec['turn_dir']).resolve()==Path(turn_dir).resolve(),'corrected source authorization differs')
   lease=R.read(root/'shared/corrected-final-lease.json');R.need(lease.get('spec')==approval['spec'],'corrected native lease is not authority-bound')
-  registry=R.read(root/'shared/final-browser-leases.json');R.need(registry.get('owner')=='final-gate' and registry.get('sha')==sha and registry.get('tree')==spec['tree'] and registry.get('turn_dir')==spec['turn_dir'] and registry.get('parent_unit')==spec['unit'] and registry.get('lanes')=={'5':spec['unit']} and registry.get('recovery_jobs',[])==[],'corrected native sole5 registry differs')
+  registry=R.read(root/'shared/final-browser-leases.json');lanes={'5':spec['unit']}
+  if spec.get('prepublication'):
+   import corrected_shards as S
+   _,plan,_=S.authority(root);lanes=plan['units']
+  R.need(registry.get('owner')=='final-gate' and registry.get('sha')==sha and registry.get('tree')==spec['tree'] and registry.get('turn_dir')==spec['turn_dir'] and registry.get('parent_unit')==spec['unit'] and registry.get('lanes')==lanes and registry.get('recovery_jobs',[])==[],'corrected native frozen registry differs')
   ownership(root,spec,state=state,require_active=False,allow_completed=True)
   import base_cache as B
   B.candidate_identity(Path(tree),sha);F.check_cheap(Path(tree),Path(turn_dir));return True
@@ -68,7 +75,7 @@ def claim(root,spec_path,*,state,self_group):
   for name in [root/cfg['campaign_dir']/'campaign.lock',root/'shared/hotspots.lock',root/'shared/final-browser-leases.lock',root/'shared/final.lock']:
    handle=stack.enter_context(name.open('a'));fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
   ownership(root,spec,state=state,require_lease=False)
-  transition=R.obj(root,spec['transition']);oldproof=transition['old_final'];R.need(oldproof.get('partial_supersession'),'explicit superseded-partial predecessor required for transfer')
+  transition=R.obj(root,spec['preparation'] if spec.get('prepublication') else spec['transition']);oldproof=transition['old_final'];R.need(oldproof.get('partial_supersession'),'explicit superseded-partial predecessor required for transfer')
   registry=R.read(registry_path);reservations=R.read(reservations_path);reservation=reservations['lanes'].get('5',{})
   if transfer.exists():
    prepared=R.read(transfer/'prepared.json');R.need(prepared.get('spec')==approval['spec'] and prepared.get('partial_supersession')==oldproof['partial_supersession'],'prior transfer preparation differs');R.artifact(root,prepared['old_registry']);R.artifact(root,prepared['old_reservations'])
@@ -97,6 +104,9 @@ def claim(root,spec_path,*,state,self_group):
 
 def retirement(root,spec,transition,state):
  """Sealed completed area transaction; newly owned audit reuse is permitted."""
+ if spec.get('prepublication'):
+  import corrected_prepublication as P
+  P.validate(root,spec,state=state);return
  ret=R.obj(root,spec['retirement_request']);receipt=R.obj(root,spec['retirement_result']);done=R.obj(root,spec['retirement_exit'])
  R.need(done.get('rc')==0 and ret.get('aggregate_sha')==receipt.get('aggregate_sha')==spec['sha'],'exact completed aggregate retirement required')
  run=Path(transition['integration_run']).resolve()

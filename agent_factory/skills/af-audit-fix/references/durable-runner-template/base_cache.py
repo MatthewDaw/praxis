@@ -135,8 +135,28 @@ def group_by_file(results):
     return out
 
 
+def candidate_batches(files, present, size, groups=None):
+    """Optional complete disjoint scheduling groups never change selection."""
+    if groups is None:
+        groups = [files]
+    if not isinstance(groups, list) or any(not isinstance(group, list) for group in groups):
+        raise ValueError("batch scheduling groups must be lists")
+    flat = [f for group in groups for f in group]
+    if (not groups
+            or len(flat) != len(set(flat)) or set(flat) != set(files)
+            or len(present) != len(set(present)) or not set(present) <= set(files)
+            or type(size) is not int or size < 1):
+        raise ValueError("batch scheduling must preserve every selected file exactly once")
+    missing = set(present)
+    batches = []
+    for group in groups:
+        pending = [f for f in group if f in missing]
+        batches.extend(pending[i:i + size] for i in range(0, len(pending), size))
+    return batches
+
+
 # ---- the live runners (replaced by stubs in the tests) --------------------------------------------------------------------------
-def run_playwright(tree, specs, lane, log, item, prepare=True):
+def run_playwright(tree, specs, lane, log, item, prepare=True, *, workers=1, readonly_authority=None, source_sha=None):
     """Serve `tree` on the lane (lane.sh up: production-build web mode, fresh fixtures preflight) and run exactly `specs`; returns {test id: status}."""
     import gate_compare
     env = dict(os.environ, DEBT_ITEM=item or os.environ.get("DEBT_ITEM", ""))
@@ -152,9 +172,24 @@ def run_playwright(tree, specs, lane, log, item, prepare=True):
         log(f"base-cache: lane {lane} environment admission failed (rc={admission.returncode}); no browser launched")
         return None
     envtxt = admission.stdout
+    parallel_flag = ""
+    if workers != 1:
+        if workers != 2 or readonly_authority is None or source_sha is None:
+            log("base-cache: invalid readonly worker admission; no browser launched")
+            return None
+        import readonly_parallel
+        if not readonly_parallel.authorized(A, tree, source_sha, [str(Path(PROJ)/f) for f in specs], readonly_authority):
+            log("base-cache: readonly worker source/selection admission refused; no browser launched")
+            return None
+        available = int(next(row.split()[1] for row in Path("/proc/meminfo").read_text().splitlines() if row.startswith("MemAvailable:"))) // 1024
+        if available < 6500:
+            log("base-cache: readonly worker host memory floor refused; no browser launched")
+            return None
+        parallel_flag = " --workers=2"
+        log("base-cache: exact-source readonly workers=2 admitted for " + str(len(specs)) + " files")
     run_id = f"basecache-{int(time.time())}-{uuid.uuid4().hex[:8]}"
     rep = Path(tree) / PROJ / PW / "results" / run_id / "report.json"
-    cmd = f'{envtxt}\ncd {shlex.quote(str(Path(tree) / PROJ))} && export {RUN_ENV}={run_id} && exec node_modules/.bin/playwright test --config {PW}/playwright.config.ts ' + shlex.join(specs)
+    cmd = f'{envtxt}\ncd {shlex.quote(str(Path(tree) / PROJ))} && export {RUN_ENV}={run_id} && exec node_modules/.bin/playwright test --config {PW}/playwright.config.ts ' + shlex.join(specs) + parallel_flag
     rep.parent.mkdir(parents=True, exist_ok=True)
     # Keep progress even if the parent gate is killed. A timeout terminates the
     # whole browser process group before the lane can be reused by a continuation.
@@ -270,7 +305,7 @@ def resolve(a, log, runner=None):
             # One lane preparation, multiple independently complete reports. File
             # order is preserved and flow specs remain serial on the same lane.
             size = PLAYWRIGHT_BATCH_FILES if a.kind == "playwright" and not a.no_cache else len(present)
-            batches = [present[i:i + size] for i in range(0, len(present), size)]
+            batches = candidate_batches(files, present, size, getattr(a, 'batch_groups', None))
             summary.update(complete=False, batches=len(batches), completed_batches=0, ran_missing=0)
             write_receipt(a.out, merged, summary)  # replace stale success BEFORE expensive work
         for batch_index, batch in enumerate(batches if present else []):

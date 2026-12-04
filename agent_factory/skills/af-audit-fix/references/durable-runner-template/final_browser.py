@@ -4,7 +4,7 @@ import argparse, contextlib, fcntl, json, os, re, shlex, subprocess, sys, time
 from pathlib import Path
 A=Path(os.environ.get('DEBT_A') or os.environ.get('AUDIT_RUNNER_ROOT') or '.')
 C=Path(os.environ.get('DEBT_CAMPAIGN_DIR') or A/'debt-campaign')
-ALLOWED=tuple(os.environ.get('FINAL_BROWSER_LANES', '4,5,7').split(','))
+ALLOWED=tuple(os.environ.get('FINAL_BROWSER_LANES', '3,4,5,7').split(','))
 JOB_PREFIX=os.environ.get('FINAL_BROWSER_JOB_PREFIX', 'debt-job-final-gate-')
 HOST_MANAGER=os.environ.get('AUDIT_HOST_MANAGER', '')
 PROJ=os.environ.get('BASE_CACHE_PROJECT_SUBDIR', '')
@@ -55,7 +55,11 @@ def protected(root, st, state=unit_state):
         corrected_path=root/'shared/corrected-final-lease.json'
         if corrected_path.exists():
             correction=json.loads(corrected_path.read_text())
-            if correction.get('sha')==d['sha'] and correction.get('tree')==str(tree) and correction.get('turn_dir')==str(td) and lanes=={'5':correction.get('unit')}:
+            native_lanes={'5':correction.get('unit')}
+            if set(lanes)=={'3','5'}:
+                import corrected_shards
+                _,frozen,_=corrected_shards.authority(root);native_lanes=frozen['units']
+            if correction.get('sha')==d['sha'] and correction.get('tree')==str(tree) and correction.get('turn_dir')==str(td) and lanes==native_lanes:
                 import corrected_final
                 if not hasattr(corrected_final,'authorization') or not corrected_final.authorization(root,d['sha'],tree,td,state=state):raise ValueError('corrected final exact-source authorization absent')
                 corrected=True
