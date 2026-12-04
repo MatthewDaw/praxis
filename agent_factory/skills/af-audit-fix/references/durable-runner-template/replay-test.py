@@ -886,5 +886,9 @@ SCENARIOS += _publication_boundary.SCENARIOS
 _sweep_units=load(HERE,'replay_sweep_units_scenarios')
 SCENARIOS += _sweep_units.SCENARIOS
 
+
+_recheck_prompt_focus=load(HERE,'replay_recheck_prompt_focus_scenarios')
+SCENARIOS += _recheck_prompt_focus.SCENARIOS
+
 if __name__ == "__main__":
     raise SystemExit(main())
