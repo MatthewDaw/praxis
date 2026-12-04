@@ -809,6 +809,9 @@ _writer_preparation = load(HERE, "replay_writer_preparation_scenarios")
 SCENARIOS += _writer_preparation.SCENARIOS
 
 
+_native_positive = load(HERE, 'replay_native_positive_scenarios')
+SCENARIOS += _native_positive.SCENARIOS
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bindir", default=str(HERE))
