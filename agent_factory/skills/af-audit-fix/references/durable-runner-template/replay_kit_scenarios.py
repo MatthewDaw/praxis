@@ -1157,6 +1157,58 @@ def sc_campaign_parallel_run_lessons(e):
     check(len(og) == 1 and og[0]["item"] == "a", f"orphan gates: {og}")
 
 
+def sc_doctor_continuing_verdict_and_blocker_first(e):
+    """The doctor has no STUCK verdict: OK, FIXED or CONTINUING. A STUCK entry is rejected and recorded as CONTINUING, a CONTINUING run always leaves
+    doctor-plan.md and starts the next run at once (the plan opens that prompt), two runs in a row on one blocker make a BLOCKER-ONLY run that must try a
+    different approach, a deadline file puts the deadline and the must-finish list at the top, the prompt puts the biggest blocker before waste work and lets
+    the doctor change campaign policy (parks, budgets, dependencies, deferral), and a Codex-engine doctor can commit in its Praxis worktree (writable roots).
+    Every assertion fails on the previous template, which wrote verdict=STUCK and let a parked or exhausted state stand as a reason to stop."""
+    import subprocess, tempfile
+    here = Path(__file__).resolve().parent
+    sh = (here / "doctor.template.sh").read_text()
+    prompt = (here / "doctor-prompt.template.md").read_text()
+    check("verdict=STUCK model" not in sh, "the doctor template still writes a STUCK verdict")
+    for must in ("BLOCKER-ONLY RUN", "DIFFERENT approach", "doctor-plan.md", "systemd-run --user", "DOCTOR_SERVICE", "DOCTOR_WRITE_DIRS", "ENGINE_ADD_DIRS",
+                 "DEADLINE_HDR", "DOCTOR_DEADLINE_FILE", "MUST FINISH BY THEN"):
+        check(must in sh, f"doctor.template.sh lost: {must}")
+    for must in ("verdict=<OK|FIXED|CONTINUING>", "STUCK does not exist", "Do whatever it takes", "Biggest blocker first", "DEADLOCK", "nothing to start",
+                 "Plan backwards", "Never cut", "none of them is a reason to stop"):
+        check(must in prompt, f"doctor-prompt.template.md lost: {must}")
+    check("verdict=<OK|FIXED|STUCK>" not in prompt, "the prompt template still offers STUCK")
+    def snippet(start):
+        a = sh.index(start)
+        return sh[a:sh.index("\n)\n", a) + 3]
+    d = Path(tempfile.mkdtemp(prefix="doctor-verd-", dir=e.tmp))
+    def verd(entry, plan_text=None):
+        log, plan = d / "doctor.log", d / "doctor-plan.md"
+        plan.unlink(missing_ok=True)
+        log.write_text("old\n" + entry)
+        if plan_text is not None:
+            plan.write_text(plan_text)
+        code = snippet("VERD=$(python3").replace("$C/doctor-plan.md", str(plan))
+        out = subprocess.run(["bash", "-c", f"DLOG={log}; RUN_ID=dr-1; lines_before=1; C={d}; T0=0\n{code}\necho $VERD"], capture_output=True, text=True, check=True).stdout.strip()
+        return out, log.read_text(), plan
+    v, lg, plan = verd("t dr-1 verdict=STUCK model=x\n    found: blocked\n")
+    check(v == "CONTINUING" and "verdict=CONTINUING" in lg and "verdict=STUCK" not in lg and plan.exists(), "STUCK must be rejected and become CONTINUING with a plan")
+    v, lg, plan = verd("t dr-1 verdict=CONTINUING model=x\n    found: f\n", plan_text="mine")
+    check(v == "CONTINUING" and plan.read_text() == "mine", "a plan the run wrote must be kept")
+    v, lg, plan = verd("t dr-1 verdict=FIXED model=x\n    found: f\n")
+    check(v == "FIXED" and not plan.exists(), "FIXED needs no plan and no re-run")
+    def blk(text):
+        log = d / "b.log"
+        log.write_text(text)
+        return subprocess.run(["bash", "-c", f"DLOG={log}\n{snippet('BLK=$(python3')}\necho \"$BLK\""], capture_output=True, text=True, check=True).stdout.strip()
+    check(blk("t r1 verdict=CONTINUING model=o\n    found: final gate blocked\nt r2 verdict=CONTINUING model=o\n    found: nothing to start, blocked\n").startswith("2\t"),
+          "two CONTINUING runs on one blocker must trigger the blocker-only header")
+    check(blk("t r1 verdict=FIXED model=o\n    found: blocked\nt r2 verdict=CONTINUING model=o\n    found: blocked\n") == "", "one CONTINUING run must not")
+    check(blk("t r1 verdict=CONTINUING model=o\n    found: blocked\nt r2 verdict=OK model=o\n    found: on pace\n") == "", "an OK run ends the chain")
+    import json
+    dlf = d / "deadline.json"
+    dlf.write_text(json.dumps({"deadline": "2999-01-01T00:00:00+00:00", "must_finish": ["close-out"], "may_skip": "x", "never_skip": "y"}))
+    out = subprocess.run(["bash", "-c", f"A={d}; DOCTOR_DEADLINE_FILE={dlf}\n{snippet('DEADLINE_HDR=$(python3')}\necho \"$DEADLINE_HDR\""], capture_output=True, text=True, check=True).stdout
+    check("DEADLINE: 2999" in out and "MUST FINISH BY THEN: close-out" in out and "NEVER SKIP: y" in out, f"deadline header: {out}")
+
+
 SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_proof_and_flake, sc_gate_static_rules,
              sc_gate_spelling_stored_literal_allowed, sc_gate_spelling_ui_copy_rejected_with_help, sc_gate_spelling_new_identifier_rejected,
              sc_gate_infra_parked_not_charged, sc_gate_typecheck_and_boot, sc_gate_review_fix_in_place,
@@ -1166,4 +1218,5 @@ SCENARIOS = [sc_gate_lands_with_baseline_and_owning_package, sc_gate_regression_
              sc_watchdog_one_pass_wires, sc_memguard_never_kills_a_main_process, sc_overseer_report_is_verified,
              sc_install_units_and_deploy_kit, sc_lane_reservations, sc_campaign_driver_core,
              sc_campaign_throughput, sc_campaign_cleanup_phase, sc_campaign_handoff_chain, sc_campaign_ready_lands_compare_progress,
-             sc_campaign_hard_limit_tiers_and_cache, sc_campaign_efficiency_gates_preflight_caps, sc_campaign_parallel_run_lessons]
+             sc_campaign_hard_limit_tiers_and_cache, sc_campaign_efficiency_gates_preflight_caps, sc_campaign_parallel_run_lessons,
+             sc_doctor_continuing_verdict_and_blocker_first]

@@ -310,7 +310,7 @@ def sc_doctor_template(e):
         pass
     script = (HERE / "doctor.template.sh").read_text()
     check('MODEL=${DOCTOR_MODEL:-opus}' in script and "flock -n 9" in script and "SKIPPED: another doctor" in script, "top tier, one doctor at a time")
-    check("5400" in script and "doctor.lock" in script, "90 minutes of runtime, one lock")
+    check("DOCTOR_TIMEOUT_S:-10500" in script and "doctor.lock" in script, "3 hours of runtime (the next run continues), one lock")
     svc = (HERE / "systemd/PREFIX-doctor.service").read_text()
     tmr = (HERE / "systemd/PREFIX-doctor.timer").read_text()
     check("MemoryMax=6G" in svc and "RuntimeMaxSec=95min" in svc and "OnUnitInactiveSec=20min" in tmr, "6 GB, 95 min unit cap, every 20 min after the last run ends")

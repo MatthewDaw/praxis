@@ -32,9 +32,60 @@ fi
 MODEL=${DOCTOR_MODEL:-opus}; WHY="top tier by design (codex = high reasoning effort)"
 case "$MODEL" in sonnet|opus) ;; *) MODEL=opus;; esac
 
+# STUCK is not a verdict (OK | FIXED | CONTINUING). CONTINUING = a fix underway: the run writes doctor-plan.md and the NEXT run starts at once
+# from it. Two CONTINUING (or legacy STUCK) runs in a row on the same blocker (similar found: lines, or both naming a blocker) make the next run a
+# BLOCKER-ONLY RUN that must take a DIFFERENT approach than the plan tried.
+BLK=$(python3 - "$DLOG" <<'PY'
+import re, sys, difflib
+runs = []
+for l in open(sys.argv[1], errors="ignore").read().splitlines():
+    m = re.match(r"^\S+ \S+ verdict=(\w+)", l)
+    if m: runs.append({"v": m.group(1), "found": ""})
+    elif runs and l.strip().startswith("found:"): runs[-1]["found"] = l.split("found:", 1)[1].strip()
+norm = lambda s: re.sub(r"\d+", "#", s.lower())[:200]
+KEY = re.compile(r"block|stuck|deadlock|nothing to start|parked|budget|unresolved|cannot start|never start|not resum", re.I)
+same = lambda a, b: difflib.SequenceMatcher(None, norm(a), norm(b)).ratio() >= 0.7 or (KEY.search(a) and KEY.search(b))
+n = 0
+while n < len(runs) and runs[-1 - n]["v"] in ("STUCK", "CONTINUING") and (n == 0 or same(runs[-n]["found"], runs[-1 - n]["found"])):
+    n += 1
+if n >= 2: print(f"{n}\t{runs[-1]['found'][:300]}")
+PY
+)
+PLAN=""
+if [ "$(grep -oE 'verdict=[A-Z]+' "$DLOG" 2>/dev/null | tail -1)" = "verdict=CONTINUING" ] && [ -s "$C/doctor-plan.md" ]; then PLAN=$(head -c 6000 "$C/doctor-plan.md"); fi
+T0=$(date +%s)
+# 2026-12-04 (owner): an optional deadline. control/deadline.json = {deadline, must_finish[], may_skip, never_skip}; every prompt opens with it.
+DEADLINE_HDR=$(python3 - "${DOCTOR_DEADLINE_FILE:-$A/control/deadline.json}" <<'PY'
+import json, sys, datetime
+try:
+    d = json.load(open(sys.argv[1]))
+    dl = datetime.datetime.fromisoformat(d["deadline"]); left = dl - datetime.datetime.now(dl.tzinfo)
+    m = int(left.total_seconds() // 60)
+    print(f"DEADLINE: {d['deadline']} ({'%dh%02dm remaining' % (m // 60, m % 60) if m > 0 else 'PASSED %d min ago: finish the critical items at once' % -m})")
+    print("MUST FINISH BY THEN: " + "; ".join(d.get("must_finish") or []))
+    print("MAY SKIP: " + str(d.get("may_skip", "")))
+    print("NEVER SKIP: " + str(d.get("never_skip", "")))
+except Exception:
+    pass
+PY
+)
 {
   echo "# Header (written by doctor.sh)"
   echo "A=$A | run id: $RUN_ID | now: $(stamp) | you are running as model: $MODEL (reason: $WHY) | engine: $DENG (set per role in shared/engine.json)"
+  if [ -n "$DEADLINE_HDR" ]; then
+    echo "$DEADLINE_HDR"
+    echo "PLAN BACKWARDS from the deadline (prompt section 0b): check that the remaining work fits, cut or overlap until it does, and record the per-phase time budget and progress in doctor-plan.md and the deadline/forecast/cuts lines in MORNING-REPORT.md."
+    echo
+  fi
+  if [ -n "$PLAN" ]; then
+    echo "CONTINUING: the previous run did not finish its fix. Start from ITS PLAN (shared in $C/doctor-plan.md), verify its state first, and continue it now:"
+    echo "$PLAN"
+    echo "----"
+  fi
+  if [ -n "$BLK" ]; then
+    echo "BLOCKER-ONLY RUN: the last ${BLK%%$'\t'*} doctor runs ended CONTINUING/STUCK on the same blocker: ${BLK#*$'\t'}"
+    echo "Spend THIS WHOLE RUN on that blocker (no waste work, no efficiency FLAG work) and take a DIFFERENT approach than the plan above (or the previous runs) tried. STUCK is not a verdict; hard limits never forbid every route. Parked statuses, spent budgets, dependency rules, ordering, deferral, landing, unit restarts, helper turns and running the campaign's next phases yourself are all yours to use (prompt section 0)."
+  fi
   [ -n "$TRIG" ] && echo "STARTED BY A WIRE (treat as stalled until proved otherwise): $TRIG"
   echo "Last doctor.log entries:"; tail -n 16 "$DLOG" | cut -c1-300
   echo
@@ -51,11 +102,15 @@ echo "$(stamp) ov-$RUN_ID started model=$MODEL why=$WHY${TRIG:+ trigger=${TRIG:0
 export HOME=${HOME:?} PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 export CLAUDE_CONFIG_DIR=$A/claude-auth DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1
 export GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-doctor} GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-doctor@localhost} GIT_COMMITTER_NAME=${GIT_COMMITTER_NAME:-doctor} GIT_COMMITTER_EMAIL=${GIT_COMMITTER_EMAIL:-doctor@localhost}   # row 140: the doctor commits its Praxis ports
+# The Codex workspace-write sandbox keeps any path NAMED .git read-only inside a writable root, so a doctor on the Codex engine could not commit its
+# Praxis ports. DOCTOR_WRITE_DIRS (colon list, e.g. the port worktree and the git sub-dirs a worktree commit writes: worktrees/<name>, objects, refs, logs)
+# is handed to bin/engine.py as ENGINE_ADD_DIRS.
+[ -n "${DOCTOR_WRITE_DIRS:-}" ] && export ENGINE_ADD_DIRS="$DOCTOR_WRITE_DIRS${ENGINE_ADD_DIRS:+:$ENGINE_ADD_DIRS}"
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 cd "$A"
 WRAP=()
 [ "$DENG" = codex ] && WRAP=(python3 "$A/bin/engine.py" run --role doctor --engine codex --)
-timeout --kill-after=60 ${DOCTOR_TIMEOUT_S:-5400} "${WRAP[@]}" $HOME/.local/bin/claude -p --model "$MODEL" --output-format stream-json --verbose \
+timeout --kill-after=60 ${DOCTOR_TIMEOUT_S:-10500} "${WRAP[@]}" $HOME/.local/bin/claude -p --model "$MODEL" --output-format stream-json --verbose \
   --dangerously-skip-permissions --no-session-persistence --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
   --disable-slash-commands --tools Bash,Read,Write,Edit,Glob,Grep \
   <"$RD/prompt.md" >"$RD/events.jsonl" 2>"$RD/stderr.log"
@@ -94,9 +149,36 @@ if tail -n +"$((lines_before + 1))" "$DLOG" | grep -q "$RUN_ID verdict=FIXED" &&
   echo "    praxis: MISSING -- a FIXED entry must port the generic part of its fix to the Praxis worktree and name the commit (or say nothing generic)" >>"$DLOG"
 fi
 if ! tail -n +"$((lines_before + 1))" "$DLOG" | grep -q "$RUN_ID verdict="; then
-  { echo "$(stamp) $RUN_ID verdict=STUCK model=$MODEL"
+  { echo "$(stamp) $RUN_ID verdict=CONTINUING model=$MODEL"
     echo "    found: the doctor ended (rc $rc) without writing its entry; see $RD/result.txt"
     echo "    changed: nothing recorded"; } >>"$DLOG"
+fi
+# STUCK is rejected (recorded as CONTINUING); a CONTINUING run must leave doctor-plan.md (a fallback is written from its entry when it did not),
+# and starts the next run immediately (transient timer: this oneshot is inactive by then, so the same unit and limits apply).
+VERD=$(python3 - "$DLOG" "$RUN_ID" "$lines_before" "$C/doctor-plan.md" "$T0" <<'PY'
+import os, re, sys
+log, rid, before, plan, t0 = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+lines = open(log, errors="ignore").read().split("\n")
+verd, ix = "", None
+for i in range(before, len(lines)):
+    m = re.match(r"^(\S+ " + re.escape(rid) + r") verdict=(\w+)(.*)$", lines[i])
+    if m:
+        verd, ix = m.group(2), i
+        if verd == "STUCK":
+            lines[i] = f"{m.group(1)} verdict=CONTINUING{m.group(3)}"
+            lines.insert(i + 1, "    note: STUCK is not a verdict; recorded as CONTINUING (doctor-plan.md carries the next step)")
+            verd = "CONTINUING"
+            open(log, "w").write("\n".join(lines))
+        break
+if verd == "CONTINUING" and not (os.path.exists(plan) and os.path.getmtime(plan) >= t0):
+    body = "\n".join(lines[ix:ix + 8])
+    open(plan, "w").write("# Plan (written by doctor.sh: the run left none)\nThe previous run ended CONTINUING with this entry; verify its state, then continue it with a different approach if it was already tried:\n" + body + "\n")
+print(verd)
+PY
+)
+if [ "$VERD" = CONTINUING ] && [ -n "${DOCTOR_SERVICE:-}" ]; then
+  systemd-run --user --quiet --collect --on-active=5s --unit="${DOCTOR_SERVICE%.service}-continue-$(date +%s)" /usr/bin/systemctl --user start "$DOCTOR_SERVICE" >>"$RLOG" 2>&1 \
+    && echo "$(stamp) ov-$RUN_ID CONTINUING: next run starts in 5 s from doctor-plan.md" >>"$RLOG"
 fi
 echo "$(stamp) ov-$RUN_ID ended rc=$rc" >>"$RLOG"
 exit 0
