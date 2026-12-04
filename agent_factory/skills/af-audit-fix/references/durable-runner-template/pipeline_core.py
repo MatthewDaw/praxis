@@ -31,15 +31,18 @@ Configuration: <root>/pipeline.json (see pipeline.example.json); every key has a
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
 import sys
+import subprocess
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clean_repair  # noqa: E402
+import campaign_core  # noqa: E402
 
 DEFAULTS = {
     "run": "audit-run",
@@ -1242,6 +1245,89 @@ class Pipeline:
             groups.setdefault(why, []).append(case)
         out += [f"{why} ({len(v)}): {', '.join(v[:8])}" for why, v in sorted(groups.items())]
         out += self.debt_blockers()
+        out += self.consolidation_blockers()
+        return out
+
+    def consolidation_blockers(self) -> list[str]:
+        """Required handoffs close only with real landed work and retained evidence on the current landing tip."""
+        queue = self.sh / "consolidation-queue.jsonl"
+        settings = self.cfg["clean"]["consolidation"]
+        census_path = Path(settings.get("campaign_state", "debt-campaign/state.json"))
+        census_path = census_path if census_path.is_absolute() else self.root / census_path
+        expected = set()
+        try:
+            if census_path.exists() or "campaign_state" in settings:
+                census = json.loads(census_path.read_text())
+                if not isinstance(census, dict) or not isinstance(census.get("items"), dict):
+                    raise ValueError("invalid campaign items")
+                for item in census["items"].values():
+                    if not isinstance(item, dict):
+                        raise ValueError("invalid campaign item")
+                    ids = item.get("deferred_followups", [])
+                    if not isinstance(ids, list) or not all(isinstance(i, str) and i for i in ids):
+                        raise ValueError("invalid deferred follow-up census")
+                    expected.update(ids)
+        except (OSError, ValueError, TypeError) as exc:
+            return [f"consolidation campaign census unreadable or malformed: {exc}"]
+        if not queue.exists():
+            return [f"required consolidation {i}: missing queue row" for i in sorted(expected)]
+        try:
+            with (self.sh / "hotspots.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH)
+                rows = campaign_core.consolidation_rows(queue)
+        except (OSError, ValueError) as exc:
+            return [f"consolidation queue unreadable or malformed: {exc}"]
+        out = [f"required consolidation {i}: missing queue row" for i in sorted(expected - {r["id"] for r in rows})]
+        required = [r for r in rows if r.get("required", True) or r["id"] in expected]
+        if not required:
+            return out
+        gate_path = self.root / "gate.json"
+        try:
+            gate = json.loads(gate_path.read_text()) if gate_path.exists() else {}
+            if not isinstance(gate, dict):
+                raise ValueError("gate.json is not an object")
+            cfg = {**gate, **self.cfg["clean"]["consolidation"]}
+            repo = Path(cfg.get("repo", "repo.git"))
+            repo = repo if repo.is_absolute() else self.root / repo
+            ref = cfg.get("landing_branch", "audit-fix-landing")
+            if not isinstance(ref, str) or not ref:
+                raise ValueError("missing landing branch")
+        except (OSError, ValueError, TypeError) as exc:
+            return [f"required consolidation landing configuration invalid: {exc}"]
+        for row in required:
+            why = []
+            if row["id"] in expected and row.get("required") is False:
+                why.append("required campaign handoff was downgraded to optional")
+            if row.get("status") != "done":
+                why.append(f"status {row.get('status')}")
+            sha = row.get("landed_sha")
+            if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40,64}", sha):
+                why.append("missing landed_sha")
+            else:
+                try:
+                    proc = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", sha, ref],
+                                          capture_output=True, timeout=15)
+                    if proc.returncode != 0:
+                        why.append("landed_sha is not on the current landing branch")
+                except (OSError, subprocess.TimeoutExpired):
+                    why.append("cannot verify landed_sha ancestry")
+            evidence = row.get("evidence")
+            paths = [evidence] if isinstance(evidence, str) else evidence
+            if not isinstance(paths, list) or not paths:
+                why.append("missing readable evidence")
+            else:
+                try:
+                    for value in paths:
+                        if not isinstance(value, str) or not value:
+                            raise ValueError("invalid evidence path")
+                        path = Path(value)
+                        path = path if path.is_absolute() else self.root / path
+                        if not path.is_file() or not path.read_bytes():
+                            raise ValueError("empty evidence")
+                except (OSError, ValueError):
+                    why.append("missing readable evidence")
+            if why:
+                out.append(f"required consolidation {row['id']}: " + "; ".join(why))
         return out
 
     def debt_blockers(self) -> list[str]:

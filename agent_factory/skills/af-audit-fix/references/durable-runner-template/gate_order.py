@@ -14,7 +14,7 @@ A turn runs every gate through this helper (the turn dir comes from $DEBT_TURN_D
   campaign.py gate status [--tree DIR]                  the rows recorded for the current tree
 `--force WHY` on begin/run overrides a refusal and records the override (efficiency reports it). Rows go to <turn dir>/gate-timings.jsonl;
 `campaign.py efficiency` reads them (time to first failure vs total gate time, order violations).
-npm commands (`npm run|run-script|test|t|exec`) run at the npm PROJECT directory: when the tree root has no package.json the helper resolves the single
+npm commands (`npm run|run-script|test|t|exec|ci and clean-install aliases`) run at the npm PROJECT directory: when the tree root has no package.json the helper resolves the single
 manifest below it (GATE_NPM_SUBDIRS=comma,list pins the candidates; default: the one immediate child directory holding a package.json) and prints which it chose;
 none or several is a setup error (exit 2) BEFORE any compiler starts (efficiency rule GATE_CWD). The tree key still comes from --tree.
 The tree key is `git rev-parse HEAD^{tree}` of --tree (default: cwd), so a commit that changes no content does not reset the gates, and a merge does."""
@@ -120,10 +120,26 @@ def skip(tier, reason, tree=None, td=None):
     return 0
 
 
+def npm_project_command(cmd):
+    """Harmless leading flags keep cwd inference; explicit prefix/global modes do not.
+
+    Stop at npm's subcommand: child options after it retain their exact meaning.
+    Unknown options taking separate values conservatively keep the caller cwd.
+    """
+    if not cmd or Path(cmd[0]).name != "npm":
+        return False
+    for arg in cmd[1:]:
+        if arg == "--" or arg in ("--prefix", "-C", "--global", "-g", "--location") or arg.startswith(("--prefix=", "--location=", "-C")):
+            return False
+        if not arg.startswith("-"):
+            return arg in ("run", "run-script", "test", "t", "exec", "ci", "clean-install", "ic", "install-clean", "isntall-clean")
+    return False
+
+
 def command_cwd(cmd, tree=None):
-    """npm must run at a manifest, while --tree still keys the Git evidence. Only direct npm run/test commands are resolved; any other command keeps its cwd."""
+    """npm must run at a manifest, while --tree still keys the Git evidence. Direct npm run/test/ci commands (including leading flags) are resolved; any other command keeps its cwd."""
     cwd = Path(tree or os.getcwd()).resolve()
-    if len(cmd) >= 2 and Path(cmd[0]).name == "npm" and cmd[1] in ("run", "run-script", "test", "t", "exec") and not (cwd / "package.json").is_file():
+    if npm_project_command(cmd) and not (cwd / "package.json").is_file():
         pinned = [x.strip() for x in os.environ.get("GATE_NPM_SUBDIRS", "").split(",") if x.strip()]
         found = [cwd / x for x in pinned if (cwd / x / "package.json").is_file()] if pinned else \
             [d for d in sorted(cwd.iterdir()) if d.is_dir() and not d.name.startswith(".") and d.name != "node_modules" and (d / "package.json").is_file()]

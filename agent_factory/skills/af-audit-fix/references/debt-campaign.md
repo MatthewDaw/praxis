@@ -153,6 +153,38 @@ and never deadlock. Each link is code, not a prompt:
   what landed. A parked HAND-OFF item (final gate, merge, push key, resume, report) escalates at once (ALERT + doctor trigger)
   and is re-armed on the strong model after 30 min / 1 h / 2 h / 4 h with a fresh turn budget and the parked reason in its
   prompt (`campaign_core.rearm_due`).
+- A parked area with `fu_chunks` must not deadlock the final gate (row 169). Under the campaign-state lock, the driver first calls
+  `campaign_core.export_parked_followups(item, <audit-root>/shared/consolidation-queue.jsonl, live_jobs=..., source_dirty=...,
+  census_known=True, source_branch=..., source_sha=...)`. The census must cover model turns AND host jobs, the retained source
+  checkout must be clean, and the full family list must be known. Unknown census, live jobs, dirty source or malformed queue
+  refuses the transfer. Export every pending, blocked, abandoned and inactive-worker `active` family; preserve its full original
+  row (receipts and budgets), source branch/tip, area turn receipts and budgets. IDs default to `debt-audit-<area>-fuNN` and
+  keys to `concept:<area>-fuNN`; `id_prefix` is configurable. Each row is `status: queued`, `required: true`, `source: campaign-deferred`.
+  The queue is validated and atomically replaced under `shared/hotspots.lock`, with file and directory fsync, BEFORE any source
+  family becomes `deferred-to-audit` with `prior_state`. Then persist campaign state. Retries after a crash reuse the same IDs
+  and preserve claimed/done queue rows. The source item also records `deferred_followups` (the required IDs), so an absent or
+  emptied queue cannot erase the promise. The area remains `parked` and settled; the final gate starts immediately on landed work.
+- After merge/resume, a consolidation worker must perform the queued centralization: shared implementation, migrated callers,
+  safety-net checks and normal landing gates. Deferral transfers ownership; it does not complete centralization. Retain a nonempty
+  evidence file and call `Hotspots.settle(id, landed_sha, evidence=<path or list>)`. `Pipeline.completion_blockers()` refuses every
+  required row unless `status: done`, `landed_sha` is an ancestor of the CURRENT landing branch and every evidence path is a
+  readable nonempty file. It also refuses a malformed queue. Evidence paths resolve from the audit root. Repository/branch use
+  `gate.json` (`repo`, `landing_branch`, defaults `repo.git`, `audit-fix-landing`), overridable in `pipeline.json` under
+  `clean.consolidation`. Campaign census defaults to `<root>/debt-campaign/state.json` (`items.*.deferred_followups`), configurable
+  as `clean.consolidation.campaign_state`; an unreadable/malformed present census, missing required ID or attempted optional
+  downgrade blocks close. Queue rows default to required; explicitly optional rows use `required: false`. A branch name, parked
+  status, empty receipt or budget-exhaustion note cannot satisfy this guard.
+- A supervised recovery helper may continue across resume. Record `shared/recovery-leases.json` as lane →
+  `{unit, item, required_ids, job_prefix}`. Before orphan cleanup, idle-lane reap or reservation release, obtain an authoritative
+  live-unit census and call `campaign_core.recovery_lane_handoff(reservations, leases, live_units, census_known=True)`.
+  Preserve `retained` lanes and `owned_units`; only release `release` lanes and handle `orphan_units` as orphans. A live helper
+  owns its exact unit plus exact/prefixed gate jobs. An inactive helper releases only when no owned gates remain; unknown census,
+  malformed leases or a live gate without its helper refuses cleanup/resume. `resume_checks` accepts remaining reservations only
+  through `recovery_leases`, `recovery_live_units`, `recovery_census_known` facts that prove every retained lane is recovery-owned
+  and no orphan jobs remain. Stale/unowned retained campaign reservations still fail the resume gate.
+- Reuse gates only for the exact code they checked. If the landing tip is an ancestor of the final-gated campaign SHA,
+  fast-forward to that exact SHA and reuse its full final-gate receipt. A diverged landing branch produces a new merged result;
+  run the full suite once on that result before landing. An earlier component receipt or a different SHA cannot waive it.
 - The resume is done by the DRIVER, deterministically: no campaign turn or debt job running (left-over jobs stopped after a
   grace period), the landing branch contains the merged work, the landing checkout moved to the merged tip (a checkout left
   stale by `update-ref` is moved with `git read-tree -m -u <pre> HEAD`, `campaign_core.checkout_move`; the merge prompt says
@@ -287,3 +319,14 @@ Five generic fixes a run's doctor made in one afternoon, now in the template (ea
 - **Retry classification**: `campaign_core.revert_outcome` retries only infrastructure or base failures. A candidate regression is never retried, passing-gate detail ('executed base') is not
   failure evidence, and 'no new regressions' is not a finding.
 
+
+## Parked-family deadlock detection (row 169)
+
+`efficiency.campaign_deadlock(state, stamp, freshness=900)` reports `FLAG DEADLOCK` when a fresh planner has ready=0 and
+running=0 while a pending item's dependencies include parked areas with unresolved families. It ignores stale state, deliberate
+holds, live turns, gate waits and externally held work. The fix category is `durable-audit-handoff`: perform the durable transfer
+above, run final gate/merge/resume and keep required implementation/evidence outstanding at audit close.
+
+Gate npm project inference also covers `npm ci` and its clean-install aliases, including leading boolean flags. The inferred
+package directory changes only npm's working directory; the original `--tree` still identifies the gated Git content. Explicit
+npm prefix/global modes keep their requested semantics, and a missing manifest refuses the command before a receipt is charged.

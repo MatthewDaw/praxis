@@ -61,6 +61,7 @@ Stdlib only; no project names, hosts or paths.
 Hand-off chain (row 132; a parked area held the final gate forever, a parked hand-off item stopped the chain, and a resume that
 moved two files never proved the pipeline ran on the merged tip):
   dep_settled(status, kind)                done, or a parked area/cleanup item (the final gate reports it and goes on)
+  export_parked_followups(...)             durable required audit queue before closing parked families as deferred-to-audit
   rearm_due(parked_at, rearms)             a parked hand-off item re-arms on the strong model after 30 min / 1 h / 2 h / 4 h
   checkout_move(head, tip, dirty, ...)     ok | read-tree (checkout left stale by update-ref) | ff | refuse
   deps_source(want, candidates)            a tree installed from the SAME lockfile, else None (npm ci); never the pin's modules
@@ -69,10 +70,13 @@ moved two files never proved the pipeline ran on the merged tip):
 from __future__ import annotations
 
 import collections
+import copy
 import fcntl
 import json
+import os
 import re
 import time
+import tempfile
 from pathlib import Path
 
 DEFAULT_MODEL, STRONG_MODEL = "sonnet", "opus"
@@ -393,6 +397,162 @@ def dep_settled(status, kind) -> bool:
     return status == "done" or (status == "parked" and kind in ("area", "cleanup"))
 
 
+
+def consolidation_rows(path) -> list[dict]:
+    """Read the shared queue strictly. Corrupt or ambiguous state must never become an empty queue."""
+    path = Path(path)
+    try:
+        lines = path.read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    rows, ids = [], set()
+    for line in lines:
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
+                or row["id"] in ids or not isinstance(row.get("key"), str) or not row["key"]
+                or not isinstance(row.get("reason"), str) or not row["reason"]
+                or not isinstance(row.get("cases"), list) or not isinstance(row.get("files"), list)
+                or not all(isinstance(v, str) for v in row["cases"] + row["files"])
+                or not isinstance(row.get("status"), str) or not row["status"]
+                or ("required" in row and type(row["required"]) is not bool)):
+            raise ValueError("malformed or duplicate consolidation queue row")
+        ids.add(row["id"])
+        rows.append(row)
+    return rows
+
+
+def export_parked_followups(item: dict, queue, *, live_jobs, source_dirty, census_known,
+                            source_branch, source_sha, id_prefix="debt-audit") -> list[str]:
+    """Durably transfer ALL unresolved families, then settle their campaign ownership.
+
+    The driver holds its campaign-state lock and supplies an authoritative job census and a clean,
+    retained source branch/tip. Unknown checks fail closed. Persist the returned item state only after
+    this returns; a crash between queue replacement and that save safely retries the same IDs.
+    Parking settles scheduling, never the promised centralization: required queue rows still block close.
+    """
+    if (item.get("status") != "parked" or item.get("kind") != "area" or census_known is not True
+            or not isinstance(live_jobs, list) or live_jobs or source_dirty is not False
+            or not isinstance(source_branch, str) or not source_branch
+            or not isinstance(source_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40,64}", source_sha)):
+        raise ValueError("deferral requires a parked area, known idle jobs and a clean retained branch/tip")
+    area, chunks = item.get("id"), item.get("fu_chunks")
+    if not isinstance(area, str) or not area or not isinstance(chunks, list):
+        raise ValueError("unknown follow-up census")
+    pending, seen = [], set()
+    for chunk in chunks:
+        if not isinstance(chunk, dict) or chunk.get("state") not in {
+                "pending", "blocked", "abandoned", "active", "landed", "done", "deferred-to-audit"}:
+            raise ValueError("unknown follow-up state")
+        n = chunk.get("n")
+        if type(n) is not int or n < 1 or n in seen:
+            raise ValueError("unknown or duplicate follow-up identity")
+        seen.add(n)
+        if chunk["state"] in ("landed", "done"):
+            continue
+        if not isinstance(chunk.get("files"), list) or not chunk["files"] or not all(isinstance(f, str) and f for f in chunk["files"]):
+            raise ValueError("unknown follow-up files")
+        original = copy.deepcopy(chunk.get("original_family") if chunk["state"] == "deferred-to-audit" else chunk)
+        if not isinstance(original, dict) or original.get("state") not in ("pending", "blocked", "abandoned", "active"):
+            raise ValueError("missing original follow-up receipt")
+        suffix = f"{area}-fu{n:02d}"
+        row = {"id": f"{id_prefix}-{suffix}", "key": f"concept:{suffix}", "required": True,
+               "source": "campaign-deferred", "status": "queued", "reason": str(item.get("parked_reason") or item.get("reason") or "parked campaign follow-up"),
+               "cases": list(original.get("cases") or item.get("cases") or []), "files": list(original["files"]),
+               "original_family": original, "source_branch": source_branch, "source_sha": source_sha,
+               "source_turns": copy.deepcopy(item.get("turns") or []),
+               "source_budgets": {k: copy.deepcopy(v) for k, v in item.items() if "budget" in k or "limit" in k},
+               "created": time.time()}
+        pending.append((chunk, row))
+    queue = Path(queue)
+    queue.parent.mkdir(parents=True, exist_ok=True)
+    with (queue.parent / "hotspots.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rows = consolidation_rows(queue)
+        by_id = {r["id"]: r for r in rows}
+        changed = False
+        for chunk, row in pending:
+            old = by_id.get(row["id"])
+            if old is not None:
+                # Never reset claimed/done work or silently collide with an unrelated family.
+                for field in ("key", "required", "source", "files", "original_family", "source_branch", "source_sha"):
+                    if old.get(field) != row[field]:
+                        raise ValueError(f"consolidation identity collision: {row['id']} ({field})")
+            else:
+                rows.append(row)
+                changed = True
+        tmp = None
+        if changed:
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", dir=queue.parent, prefix=f".{queue.name}.", delete=False) as out:
+                    tmp = Path(out.name)
+                    out.write("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(tmp, queue)
+            finally:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
+        if pending:
+            # Also sync a crash retry's existing row before releasing source ownership.
+            with queue.open("rb") as saved:
+                os.fsync(saved.fileno())
+            fd = os.open(queue.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        # No campaign state mutation before the queue and directory entry are durable.
+        for chunk, row in pending:
+            chunk.update(state="deferred-to-audit", prior_state=row["original_family"]["state"],
+                         original_family=row["original_family"], audit_queue_id=row["id"])
+        item["deferred_followups"] = sorted(set(item.get("deferred_followups") or []) | {row["id"] for _, row in pending})
+        item["unresolved_followups"] = False
+    return [row["id"] for _, row in pending]
+
+
+
+def recovery_lane_handoff(reservations: dict, leases: dict, live_units, *, census_known) -> dict:
+    """Partition campaign lanes/jobs from an authoritative live census before resume or idle reap.
+
+    Recovery leases are shared/recovery-leases.json lane -> {unit,item,required_ids,job_prefix}.
+    A live helper owns its lane and exact/prefixed host jobs; inactive helpers release only with
+    no live owned gate. Unknown census/malformed leases refuse any destructive action.
+    """
+    if (census_known is not True or not isinstance(reservations, dict) or not isinstance(leases, dict)
+            or not isinstance(live_units, list) or not all(isinstance(u, str) and u for u in live_units)):
+        raise ValueError("unknown recovery job/reservation census")
+    live, retained, owned = set(live_units), {}, set()
+    for lane, lease in leases.items():
+        if (lane not in reservations or not isinstance(lease, dict)
+                or not all(isinstance(lease.get(k), str) and lease[k] for k in ("unit", "item", "job_prefix"))
+                or not isinstance(lease.get("required_ids"), list) or not lease["required_ids"]
+                or not all(isinstance(v, str) and v for v in lease["required_ids"])):
+            raise ValueError("malformed or unreserved recovery lease")
+        unit, prefix = lease["unit"], lease["job_prefix"]
+        gates = {u for u in live if u == prefix or u.startswith(prefix + "-")}
+        if unit in live:
+            retained[lane] = reservations[lane]
+            owned |= gates | {unit}
+        elif gates:
+            raise ValueError("inactive recovery helper still has live owned gates")
+    return {"retained": retained, "release": {k: v for k, v in reservations.items() if k not in retained},
+            "owned_units": sorted(owned), "orphan_units": sorted(live - owned)}
+
+
+def _resume_reservations_settled(f: dict) -> bool:
+    reserved = f.get("reserved_lanes")
+    if not reserved:
+        return True
+    try:
+        handoff = recovery_lane_handoff(reserved, f.get("recovery_leases"), f.get("recovery_live_units"),
+                                        census_known=f.get("recovery_census_known"))
+        return not handoff["release"] and not handoff["orphan_units"]
+    except ValueError:
+        return False
+
+
 def rearm_due(parked_at, rearms, t=None, backoff=HANDOFF_REARM_S) -> bool:
     """A parked HAND-OFF item (final gate, merge, resume, report) is re-armed on the strong model after a growing backoff, with a fresh
     turn budget and the parked reason in its prompt; it escalates (ALERT + doctor) when it parks. Areas stay parked and are reported."""
@@ -422,7 +582,7 @@ def resume_checks(f: dict) -> list:
     reserved_lanes, repair_timer_enabled, repair_timer_active, watcher_enabled, held_tips, landing_tip, final_phase, final_tip,
     recheck_running."""
     return [("pause lifted", not f.get("pause_present")),
-            ("lane reservations released", not f.get("reserved_lanes")),
+            ("lane reservations released or verified recovery-owned", _resume_reservations_settled(f)),
             ("repair timer enabled and active", bool(f.get("repair_timer_enabled") and f.get("repair_timer_active"))),
             ("AI watcher timer enabled", bool(f.get("watcher_enabled"))),
             ("held failures wait for a sweep on the new tip", all(t == f.get("landing_tip") for t in f.get("held_tips") or [])),

@@ -31,6 +31,7 @@ FLAG rules (add a rule here whenever the owner or coordinator finds an obvious s
   REPLAY_SELECTION  a paired replay omitted required differing test identities               -> selection-preflight
   QUEUED_SCOPE      an overlap wait comes only from future follow-up anchors                 -> active-scope
   ORPHAN_GATE       a capped model released an item while its host gates still run            -> retain-job-ownership
+  DEADLOCK          fresh idle planner blocked by parked unresolved dependencies              -> durable-audit-handoff
 Each FLAG line: `FLAG <RULE> [<window>] <subject>: <numbers> -> fix: <category>`."""
 import collections, json, os, re, statistics, sys, time
 from pathlib import Path
@@ -273,11 +274,33 @@ def gather(K, since):
     capacity = [r for r in read_jsonl(K.C / "capacity.jsonl") if float(r.get("ts") or 0) >= since]
     engine = [r for r in read_jsonl(K.SH / "engine/events.jsonl") if float(r.get("ts") or 0) >= since]
     queued_scope, orphan = queued_scope_waits(K, st, logs), orphan_gates(K, st)
-    return {"orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
+    return {"campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
             "conc": list(K.CONCURRENCY), "state_conc": st.get("concurrency"), "lanes": {"reserved": list(K.RESERVED_LANES), "held": sorted(K.lane_holders(st))}}
 
 
 # ---- analyze ------------------------------------------------------------------------------------------------------------------
+def campaign_deadlock(st, stamp, freshness=900):
+    """A fresh empty planner plus unfinished dependency ownership is deadlock."""
+    cap = st.get("concurrency") or {}
+    if (not st.get("last_tick") or not 0 <= stamp - float(st["last_tick"]) <= freshness
+            or cap.get("ready") != 0 or cap.get("running") != 0
+            or (st.get("holds") or {}).get("reasons")):
+        return []
+    items = st.get("items") or {}
+    if any(it.get("gate_wait") or it.get("mac_held") or
+           any(t.get("outcome") == "running" for t in it.get("turns", [])) for it in items.values()):
+        return []
+    rows = []
+    for iid, it in items.items():
+        if it.get("status") != "pending":
+            continue
+        blockers = [dep for dep in it.get("deps", []) if dep in items and
+                    items[dep].get("status") == "parked" and items[dep].get("unresolved_followups")]
+        if blockers:
+            rows.append(dict(item=iid, blockers=blockers, ts=st["last_tick"]))
+    return rows
+
+
 def cap_for(conc, mem):
     return next(n for floor, n in conc if mem >= floor)
 
@@ -288,6 +311,9 @@ def analyze(d, window_s, now):
     rep = {"window_h": window_s / 3600.0, "by_item": {}, "by_kind": {}, "flags": [], "notes": []}
     wl = f"{window_s / 3600:g}h"
     flags = rep["flags"]
+    rep["campaign_deadlocks"] = d.get("campaign_deadlocks", [])
+    for row in rep["campaign_deadlocks"]:
+        flags.append(f"FLAG DEADLOCK [{wl}] item {row['item']}: empty fresh planner while parked unresolved dependencies {', '.join(row['blockers'])} hold required phases -> fix: durable-audit-handoff (export retained families as required audit consolidation; preserve source, receipts and strict completion)")
     setup = {(t['item'], t['n'], e['log']) for t in turns for e in t.get('setup_errors', []) if float(e.get('ts') or 0) >= since}
     rep['gate_setup'] = {'failed_invocations': len(setup), 'turns': sorted({f'{item}#{n}' for item, n, _ in setup})}
     if setup:

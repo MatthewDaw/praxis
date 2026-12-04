@@ -747,6 +747,9 @@ SCENARIOS += _kit.SCENARIOS
 # Clean repair (debt ratchets, consolidation credit, hotspot trigger, cleanup lane) and the doctor every unattended run gets.
 _clean = load(HERE, "replay_clean_scenarios")
 SCENARIOS += _clean.SCENARIOS
+# Durable transfer of parked campaign families into required audit consolidation work.
+_handoff = load(HERE, "replay_campaign_handoff_scenarios")
+SCENARIOS += _handoff.SCENARIOS
 
 
 def main() -> int:

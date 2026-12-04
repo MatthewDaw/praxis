@@ -263,12 +263,12 @@ class Hotspots:
                     r["status"], r["claimed"] = "running", t or now()
                     self.queue.write_text("".join(json.dumps(x, separators=(",", ":")) + "\n" for x in rows))
                     st = self.state()
-                    st["keys"].setdefault(r["key"], {})["state"] = "consolidating"
+                    st["keys"].setdefault(r["key"], {}).update(state="consolidating", item=r["id"])
                     _wj(self.file, st)
                     return r
         return None
 
-    def settle(self, item_id: str, sha: str, left_duplicated=()) -> bool:
+    def settle(self, item_id: str, sha: str, left_duplicated=(), evidence=None) -> bool:
         """The item landed (safety net green): the key is OK again, its counters restart, the paused cases may be re-run."""
         with open(self.lock, "a") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)
@@ -285,7 +285,9 @@ class Hotspots:
                 rows = [json.loads(l) for l in self.queue.read_text().splitlines() if l.strip()]
                 for r in rows:
                     if r["id"] == item_id:
-                        r.update(status="done", sha=sha, finished=now())
+                        r.update(status="done", sha=sha, landed_sha=sha, finished=now())
+                        if evidence is not None:
+                            r["evidence"] = evidence
                 self.queue.write_text("".join(json.dumps(x, separators=(",", ":")) + "\n" for x in rows))
             return hit
 

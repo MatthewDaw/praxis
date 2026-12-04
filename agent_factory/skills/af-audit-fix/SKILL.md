@@ -28,7 +28,7 @@ VERIFY external signals → FINISH. Do not place authored check lists on tickets
 | 1. Discovery (smoke pass, full audit) | [discovery.md](references/discovery.md) and the sections below | every original has a verdict; the balancer enters repair-only mode |
 | 2. Clean repair loop (repairs + hotspot consolidation + the cleanup lane, in parallel) | [repair-loop.md](references/repair-loop.md), [clean-repair.md](references/clean-repair.md) | queue drained or every case settled; no hotspot left paused |
 | 3. Review and verification | [review-and-verification.md](references/review-and-verification.md) | every landed repair verified in a browser |
-| 4. Final pass in rounds, close | [final-pass-and-close.md](references/final-pass-and-close.md) | `completion_blockers()` empty (including: no debt ratchet worse than at Phase 0); ledger `advance` with `open_work: []` |
+| 4. Final pass in rounds, close | [final-pass-and-close.md](references/final-pass-and-close.md) | `completion_blockers()` empty (including: no debt ratchet worse than at Phase 0); all required consolidation queue items done with landed proof and readable evidence; ledger `advance` with `open_work: []` |
 
 Repair and verification start as soon as discovery finds the first failure and run in parallel with it.
 
@@ -60,7 +60,9 @@ rounds), `lane-stack.sh`, `fixture_kit.py`, `pipeline_core.py`, `watchdog_wires.
 `deploy-kit.sh`, unit templates and prompts. On macOS, the launchd example. Do not run a long audit as an interactive
 looping agent session, and never under tmux, nohup or a subagent; that is the slow, fragile path. For a multi-item
 overnight campaign that must finish (for example a technical-debt cleanup) and then resume a paused audit, use the
-campaign driver pattern in `references/debt-campaign.md` (`campaign_core.py`: lessons ledger, failure signatures,
+campaign driver pattern in `references/debt-campaign.md`. Parked areas settle the campaign final gate after unresolved families
+are durably exported as required audit consolidation work; final gate → merge → resume precedes that follow-up work, and audit
+completion waits for its landed implementation and evidence (`campaign_core.py`: lessons ledger, failure signatures,
 Sonnet by default with Opus only by escalation, derived phases, hand-off by heartbeat; throughput: concurrency by memory,
 lanes as one pool, disk hold 22 / floor 18 GB, `media_dedupe.py`). The doctor is installed with
 the units (`install-units.sh`), together with `debt.json` (debt guards) and `gate.json safety_net`. Every pipeline

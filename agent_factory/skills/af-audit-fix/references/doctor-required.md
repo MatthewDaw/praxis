@@ -25,6 +25,17 @@ It judges by **outcomes** (landed shas, metric deltas, items changing state), ne
 logs growing are not progress. `OK` means work landed since the last run, pace is normal and no waste was found; `FIXED` and
 `STUCK` (a problem it could not fix, with what it tried) are the other verdicts, appended to `doctor/doctor.log`.
 
+## Parked work and true completion (row 169)
+
+When parked areas with unresolved follow-up families hold the final gate, fix that blocker first. The doctor may transfer
+those families into the audit consolidation queue using `campaign_core.export_parked_followups`; see [debt-campaign.md](debt-campaign.md).
+Require a known idle job census, a clean retained source branch and durable idempotent queue export before closing source ownership.
+The area remains parked and settled so final gate, merge and resume proceed. Every exported row remains required: the follow-up
+worker performs the actual centralization with working code and evidence. The audit completion guard requires done status, a landed
+SHA on the current landing branch and readable nonempty evidence. The retained `deferred_followups` census still blocks close if
+queue rows disappear or are made optional. Preserve proven active recovery-helper lanes and their host jobs across resume using
+`recovery_lane_handoff`; release unused lanes, and refuse unknown ownership. Parking, deferral or a spent budget never proves that work complete.
+
 ## Efficiency analysis and the missed-speed-up rule (row 138)
 
 The doctor must not be the only place speed-ups are found. A campaign driver ships `efficiency` (template `efficiency.py`; `campaign.py efficiency
@@ -49,6 +60,7 @@ the base-cache hit rate and tokens per landed change by role, and derives FLAG l
 | REPLAY_SELECTION | a paired replay omitted required differing test identities (row 139) | selection preflight |
 | QUEUED_SCOPE | an overlap wait comes only from future follow-up anchors (row 139) | active scope |
 | ORPHAN_GATE | a capped model released an item while its host gates still run (row 139) | retain job ownership |
+| DEADLOCK | fresh ready=0/running=0 planner blocked by parked unresolved dependencies (row 169) | durable audit handoff |
 
 The doctor prompt REQUIRES running it (questions 2 and 3) and acting on every FLAG: a fix, or a one-line reason in `doctor.log` ("why this is not
 waste"); the entry carries a `flags:` line and `doctor.template.sh` appends `flags: MISSING` when open flags were not answered. THE RULE: if the owner
