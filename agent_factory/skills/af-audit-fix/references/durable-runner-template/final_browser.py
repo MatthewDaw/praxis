@@ -57,6 +57,18 @@ def protected(root, st, state=unit_state):
             # A child pending launch remains protected by the registered active parent.
         parent=[json.loads(p.read_text()) for p in (td/'jobs').glob('*.json')]
         if not any(row.get('unit')==d['parent_unit'] and Path(row['turn_dir']).resolve()==td.resolve() for row in parent): raise ValueError('parent job is not registered')
+        # Recovery collectors retain the original frozen lane set until every
+        # declared replacement has definitely exited. An original OOM parent
+        # exiting cannot make its replacement's live stack available to reapers.
+        recovery=d.get('recovery_jobs',[])
+        if not isinstance(recovery,list):raise ValueError('malformed recovery ownership')
+        for row in recovery:
+            if not isinstance(row,dict):raise ValueError('malformed recovery owner')
+            unit=row.get('unit');lane=row.get('lane')
+            if lane not in lanes or row.get('source')!=d['sha'] or row.get('original_unit')!=lanes[lane]:raise ValueError('foreign recovery source/lane')
+            if not re.fullmatch(re.escape(JOB_PREFIX)+r'[a-z0-9-]+\.service',unit or '') or unit in units:raise ValueError('foreign/duplicate recovery unit')
+            if sum(row.get('unit')==unit and Path(row.get('turn_dir','')).resolve()==td.resolve() for row in parent)!=1:raise ValueError('recovery job is not uniquely registered')
+            units.append(unit)
         states=[state(u) for u in units]
         if 'unknown' in states: raise ValueError('unit state unknown')
         if all(s=='inactive' for s in states): result['protected'].clear()
@@ -74,6 +86,16 @@ def protected(root, st, state=unit_state):
         result['errors'].append(str(exc))
         # Malformed registry is never authority to reassign a potentially live lane.
         if not result['protected']: result['protected'].update(ALLOWED)
+    # A sealed settled shard can be used by normal repairs while another shard
+    # remains live. Invalid release proof fails closed for every declared lane.
+    try:
+        marker=root/'shared/early-audit-overlap.json'
+        data=json.loads(marker.read_text()) if marker.exists() else {}
+        if data.get('browser_partial_releases'):
+            import final_partial
+            result['protected'].difference_update(final_partial.released(root,data))
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
+        result['protected'].update(lanes if isinstance(locals().get('lanes'),dict) else ALLOWED);result['errors'].append('partial shard release: '+str(exc))
     return result
 
 def census(data, project_root=None):

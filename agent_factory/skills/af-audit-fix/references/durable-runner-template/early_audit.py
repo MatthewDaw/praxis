@@ -220,6 +220,9 @@ def drive(root,*,dry=False,campaign_locked=False):
    if cfg.get('result_stream_unit'):ensure_stream(root,cfg)
    if cfg.get('retire_failed_browser_resources') is True:
     import early_resources
+    if data.get('browser_recovery_request'):
+     import final_partial
+     data=final_partial.publish(root,data,campaign_locked=campaign_locked)
     if data.get('browser_recovery_request') and not data.get('browser_reconciliation'):
      import final_reconciliation
      jobs=[read(path) for path in (Path(data['turn_dir'])/'jobs').glob('*.json')]

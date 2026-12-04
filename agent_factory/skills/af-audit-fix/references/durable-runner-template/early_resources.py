@@ -19,7 +19,7 @@ def continuation_hold(root):
     if not path.exists():return False
     try:
         d=read(path)
-        return d.get('phase')=='active' and d.get('browser_retirement',{}).get('phase') in ('prepared','retired')
+        return d.get('phase')=='active' and ('browser_recovery_request' in d or d.get('browser_retirement',{}).get('phase') in ('prepared','retired'))
     except (OSError,ValueError,TypeError,AttributeError):return True
 
 def retire(root,data,cfg,recovery_leases,*,campaign_locked=False):
@@ -93,23 +93,27 @@ def retire(root,data,cfg,recovery_leases,*,campaign_locked=False):
             merged[identity]=status
         artifacts.extend([log,report_path,meta_path])
     if set(merged)!=set(expected):raise ValueError('full browser collection incomplete')
+    released=set()
+    if d.get('browser_partial_releases'):
+        import final_partial
+        released=final_partial.released(root,d)
     stacks=cfg.get('browser_stack_units');gates=cfg.get('normal_gate_units')
     if not isinstance(stacks,dict) or set(stacks)!=wanted or not isinstance(gates,list):raise ValueError('explicit stack/gate census required')
-    for unit in [*stacks.values(),*gates]:
+    for unit in [*[unit for lane,unit in stacks.items() if lane not in released],*([] if released else gates)]:
         if final_browser.unit_state(unit)!='inactive':raise ValueError('browser stack or normal gate live/unknown')
-    for lane in browser:
+    for lane in wanted-released:
         if (root/'lanes'/lane/'debt-saved').exists():raise ValueError('browser lane target restoration incomplete')
     leases=recovery_leases()
     if leases.get('errors') or set(leases.get('protected',leases.get('active',{})))&wanted:raise ValueError('foreign or unknown recovery ownership')
     reservations_path=root/'shared/lane-reservations.json';reservations=read(reservations_path);lanes=reservations['lanes']
     retirement=d.get('browser_retirement',{})
-    if retirement.get('phase')!='prepared' and not wanted<=set(lanes):raise ValueError('expected browser reservations missing')
+    if retirement.get('phase')!='prepared' and not (wanted-released)<=set(lanes):raise ValueError('expected browser reservations missing')
     if any(lanes[n].get('owner') not in ('debt','debt agents','debt-campaign','campaign') for n in browser if n in lanes):raise ValueError('foreign browser reservation owner')
     with contextlib.ExitStack() as stack:
         for name in ('final-browser-leases.lock','work.lock','land.lock'):
             lock=stack.enter_context((root/'shared'/name).open('a'));fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         if read(reservations_path)!=reservations or read(marker)!=d:raise ValueError('browser ownership moved')
-        if any(final_browser.unit_state(unit)!='inactive' for unit in [*units,*stacks.values(),*gates]):raise ValueError('browser/gate census moved')
+        if any(final_browser.unit_state(unit)!='inactive' for unit in [*units,*[unit for lane,unit in stacks.items() if lane not in released],*([] if released else gates)]):raise ValueError('browser/gate census moved')
         if not retirement:
             backup=root/'shared/deploy-backups'/('failed-browser-resources-'+str(time.time_ns()));backup.mkdir(parents=True)
             for name,path in [('marker.json',marker),('reservations.json',reservations_path),('lease.json',lease_path)]: (backup/name).write_bytes(path.read_bytes())

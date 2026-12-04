@@ -55,7 +55,11 @@ def inspect(root,data,cfg,request):
     U.require(set(merged)==set(expected),'complete native identity census missing')
     counts=dict(cases=len(merged),failed=sum(v in G.BAD for v in merged.values()),positive_skips=sum(expected[k]=='passed' and v in G.SKIP for k,v in merged.items()))
     # Every registered producer is retained, including earlier failed setup attempts.
-    for unit,row in jobs.items():proof.append(U.artifact(td/'jobs'/next(p.name for p in (td/'jobs').glob('*.json') if U.read(p).get('unit')==unit)))
+    original_failed={lanes[lane] for lane in request['replacements']}
+    for unit,row in jobs.items():
+        proof.append(U.artifact(td/'jobs'/next(p.name for p in (td/'jobs').glob('*.json') if U.read(p).get('unit')==unit)))
+        if unit not in original_failed:
+            log,rc=terminal(row,td);proof.append(U.artifact(log))
     unresolved={identity:dict(required=True,status='unresolved',native_status=status,sha=d['sha'],reason='unexpected positive skip' if status in G.SKIP else 'native failure') for identity,status in merged.items() if status in G.BAD or expected[identity]=='passed' and status in G.SKIP}
     return dict(schema=1,unresolved_obligations=unresolved,sha=d['sha'],tree=d['tree'],turn_dir=str(td),parent_unit=d['parent_unit'],request=request,reports=reports,proof=proof,counts=counts,required_final_pending=True,fresh_gate_pass=False),merged
 

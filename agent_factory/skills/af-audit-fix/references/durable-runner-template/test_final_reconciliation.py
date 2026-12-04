@@ -26,6 +26,8 @@ def scenario(bad=None):
   request=dict(schema=1,replacements={'5':dict(unit=new,report=str(result),journal=Q.U.artifact(journal))});d['browser_recovery_request']=request;put(sh/'early-audit-overlap.json',d)
   cfg=dict(browser_lanes=['4','5'],campaign_dir='campaign',job_prefix='job-final-',model_prefix='owner-final-',browser_stack_units={'4':'audit-lane4.service','5':'audit-lane5.service'},normal_gate_units=['audit-gate.service'])
   def state(unit):return 'active' if bad=='live-recovery' and unit==new else 'unknown' if bad=='unknown-owner' and unit==units['5'] else 'inactive'
+  if bad=='unselected-no-terminal':
+   log=td/'incomplete-attempt.log';log.write_text('no terminal receipt');put(td/'jobs/extra.json',dict(unit='job-final-earlier.service',turn_dir=str(td),log=str(log),started=1000))
   if bad=='missing':put(result,{})
   if bad=='foreign-meta':put(Path(str(result)+'.meta.json'),dict(sha='b'*40,fingerprint='fp',source='mixed',complete=True))
   if bad=='partial':put(Path(str(result)+'.meta.json'),dict(sha=sha,fingerprint='fp',source='mixed',complete=False))
@@ -46,5 +48,5 @@ def scenario(bad=None):
   assert set(Q.U.read(sh/'lane-reservations.json')['lanes'])=={'2','3','8'};assert (sh/'consolidation-queue.jsonl').read_bytes()==qbefore
   assert (td/'2.log').read_bytes()==b'' and Q.U.read(run/'lane5-results.json.meta.json')['complete'] is False,'original OOM evidence changed'
   assert R.continuation_hold(root) and Q.U.read(sh/'early-audit-overlap.json')['phase']=='active'
-for bad in [None,'positive-skip','live-recovery','unknown-owner','missing','foreign-meta','partial','no-OOM','unregistered','foreign-file','journal-start','source-drift','tamper']:scenario(bad)
+for bad in [None,'positive-skip','live-recovery','unknown-owner','missing','foreign-meta','partial','no-OOM','unregistered','foreign-file','journal-start','source-drift','tamper','unselected-no-terminal']:scenario(bad)
 print('recovery reconciliation: PASS (exact complete failed native union, sealed OOM lineage and selected new collector, inactive-only retirement; original evidence/queue/recovery preserved; source/foreign/partial/live/tamper negatives)')

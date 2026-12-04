@@ -297,7 +297,7 @@ def gather(K, since):
     engine = [r for r in read_jsonl(K.SH / "engine/events.jsonl") if float(r.get("ts") or 0) >= since]
     queued_scope, orphan = queued_scope_waits(K, st, logs), orphan_gates(K, st)
     import writer_preparation,native_positive
-    return {"post_native_positive_vetoes": native_positive.collect(K.A),"worker_ooms":managed_worker_ooms(K,time.time()),"writer_preparation_waits": writer_preparation.waits(K.A, since, time.time()), "worker_memory": managed_worker_memory(K,time.time()), "browser_serial": browser_serial(st, since, time.time()), "campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
+    return {"settled_lane_holds": __import__("settled_lane").collect(K.A, since, time.time()),"post_native_positive_vetoes": native_positive.collect(K.A),"worker_ooms":managed_worker_ooms(K,time.time()),"writer_preparation_waits": writer_preparation.waits(K.A, since, time.time()), "worker_memory": managed_worker_memory(K,time.time()), "browser_serial": browser_serial(st, since, time.time()), "campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
             "conc": list(K.CONCURRENCY), "state_conc": st.get("concurrency"), "lanes": {"reserved": list(K.RESERVED_LANES), "held": sorted(K.lane_holders(st))}}
 
 
@@ -361,6 +361,9 @@ def analyze(d, window_s, now):
     rep['post_native_positive_vetoes']=[r for r in d.get('post_native_positive_vetoes',[]) if since<=float(r.get('ts') or 0)<=now]
     for row in rep['post_native_positive_vetoes']:
         flags.append(f"FLAG POST_NATIVE_POSITIVE_VETO [{wl}] source {row['source_sha'][:12]}: {row['native_positive_cases']} actual native positive cases vetoed after {row['observed_network_events']} observed global network events -> fix: positive-evidence-precedence (retain reports/events/failed gate; normal positive payload assertions stay positive; quiet proof remains mandatory for failed-assertion attribution and case-specific target-latency review)")
+    rep['settled_lane_holds'] = [r for r in d.get('settled_lane_holds',[]) if r.get('verified') is True and since<=r.get('observed_ts',0)<=now]
+    for row in rep['settled_lane_holds']:
+        flags.append(f"FLAG SETTLED_LANE_HOLD [{wl}] {row['unit']}: complete native shard {row['cases']} identities retained its reservation {row['held_seconds']}s before sealed independent handoff -> fix: settled-shard-release (source/report/producer/model/stack proof and normal locks, preserve live peer collectors and every required final/failure obligation)")
     rep['writer_preparation_waits'] = d.get('writer_preparation_waits', [])
     for row in rep['writer_preparation_waits']:
         flags.append(f"FLAG WRITER_PREPARATION_HOLD [{wl}] case {row['case']}: source-bound accepted failure held {row['waited_s']}s behind occupied verification lane -> fix: source-only-preparation (reserve model/warming memory; retain unverified owned WIP; same attempt/time budget; browser and landing gates remain mandatory)")
