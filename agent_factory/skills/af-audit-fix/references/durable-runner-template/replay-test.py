@@ -897,5 +897,8 @@ SCENARIOS += _lane_role.SCENARIOS
 _recheck_source_bindings=load(HERE,'replay_recheck_source_bindings_scenarios')
 SCENARIOS += _recheck_source_bindings.SCENARIOS
 
+_response_drain=load(HERE,'replay_response_drain_scenarios')
+SCENARIOS += _response_drain.SCENARIOS
+
 if __name__ == "__main__":
     raise SystemExit(main())
