@@ -848,6 +848,9 @@ SCENARIOS += _corrected_prepublication.SCENARIOS
 _readonly_parallel=load(HERE,'replay_readonly_parallel_scenarios')
 SCENARIOS += _readonly_parallel.SCENARIOS
 
+_prepublication_audit=load(HERE,'replay_prepublication_audit_scenarios')
+SCENARIOS += _prepublication_audit.SCENARIOS
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bindir", default=str(HERE))

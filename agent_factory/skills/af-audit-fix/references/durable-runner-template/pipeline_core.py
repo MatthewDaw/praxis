@@ -932,11 +932,13 @@ class Pipeline:
             fr.update(phase="done", done_ts=now())
             wj(self.final_file, fr)
             return fr
-        import post_publication_sweep
-        overlap = post_publication_sweep.ready(self.root, fr) if self.cfg['stream_sweep_failures'] else None
+        import post_publication_sweep, prepublication_audit
+        overlap = (post_publication_sweep.ready(self.root, fr) or prepublication_audit.ready(self.root, fr)) if self.cfg['stream_sweep_failures'] else None
         if overlap:
             tip = overlap['sweep_sha']
             fr['scheduling_overlap'] = overlap
+            if overlap.get('kind')=='unpublished-frozen-first-sweep':
+                fr['unpublished_audit']=dict(overlap);fr['unpublished_passes']={};fr['unpublished_failures']={}
         exclude = set(cases) | set(fr.get("passed") or {})
         neighbors = []
         for unit in sorted(touched_units):
@@ -954,6 +956,13 @@ class Pipeline:
         fr = self.final()
         fr.setdefault("cases", {})[case] = {"verdict": verdict, "build": tip, "run": fr.get("run"), "round": fr.get("round"), "ts": now()}
         fr.setdefault("progress", {})[case] = now()
+        import prepublication_audit
+        if prepublication_audit.pending(fr):
+            if verdict=="passed":fr.setdefault("unpublished_passes",{})[case]=dict(fr["cases"][case])
+            elif verdict=="failed":fr.setdefault("unpublished_failures",{})[case]={"note":f"candidate sweep {fr.get('round')} failed", "result":result, "verdict":dict(fr["cases"][case])}
+            if verdict in ("passed","failed"):self._unstall(fr,case)
+            else:self.note_stall(fr,case,f"{verdict} verdict")
+            wj(self.final_file,fr);return
         if verdict == "passed":
             fr.get("publication_deferred", {}).pop(case, None)
             fr.setdefault("passed", {})[case] = {"build": tip, "round": fr.get("round")}
@@ -1037,6 +1046,8 @@ class Pipeline:
         """A sweep failure is held unless configured streaming permits preparation on the frozen tip.
         Owner pauses always hold it. Attempts remain intact; sweep_gate.py separately admits only proven independently pinned failures."""
         fr = self.final()
+        import prepublication_audit
+        if prepublication_audit.pending(fr):return "unpublished-candidate-held"
         if self.recheck()["cases"].get(case, {}).get("landed_ts", 0) > float(fr.get("frozen_ts") or float("inf")):
             return "awaiting-next-sweep"
         if fr.get("phase") == "sweep" and not self.stream_sweep_failures_on():
@@ -1112,7 +1123,8 @@ class Pipeline:
     def end_sweep(self) -> dict:
         """Every sweep check has a verdict or a skip: release ALL held failures at once (writers fix them in parallel)."""
         fr = self.final()
-        held = {} if self.paused() else rj(self.held_file, {})   # a deliberate pause keeps every failure held
+        import prepublication_audit
+        held = {} if self.paused() or prepublication_audit.pending(fr) else rj(self.held_file, {})   # a deliberate pause keeps every failure held
         if held:
             wj(self.held_file, {})
         fr.update(phase="fix", fix_started_ts=now())
@@ -1126,6 +1138,8 @@ class Pipeline:
 
     def fix_wait(self) -> str | None:
         """Why the fix phase cannot hand over to the next sweep yet (None = it can)."""
+        import prepublication_audit
+        if prepublication_audit.pending(self.final()):return 'candidate audit awaits exact genuine publication'
         if sweep_boundary.held(self.root):return 'owner publication boundary; all unchecked IDs required next sweep'
         pause = self.paused()
         if pause:
@@ -1137,7 +1151,7 @@ class Pipeline:
             return "held sweep failures not released yet"
         busy = [c for c, l in self.all_leases().items() if l.get("state") in ACTIVE and not l.get("owner_hands_on")]
         import post_publication_sweep
-        overlap = post_publication_sweep.ready(self.root, self.final()) if self.cfg['stream_sweep_failures'] else None
+        overlap = (post_publication_sweep.ready(self.root, self.final()) or prepublication_audit.ready(self.root,self.final())) if self.cfg['stream_sweep_failures'] else None
         if busy and not overlap:
             return f"repairs in flight: {', '.join(busy[:6])}"
         if any(self.candidates.glob("*.json")) and not overlap:
@@ -1174,14 +1188,24 @@ class Pipeline:
     def rounds_advance(self, tip: str, touched_units: dict | None = None, original_verdicts: dict | None = None) -> dict:
         """sweep -> (all checks accounted) -> fix -> (drained) -> next sweep over open cases only -> ... -> done."""
         fr = self.final()
+        import prepublication_audit
+        if prepublication_audit.pending(fr):
+            receipt=prepublication_audit.accepted(self.root,fr)
+            if receipt:
+                prepublication_audit.promote(fr,receipt);wj(self.final_file,fr)
+                for case,entry in fr.get('unpublished_passes',{}).items():
+                    if case in fr.get('passed',{}):self.record_verdict(case,'passed',fr['tip'])
+                for case,entry in fr.get('unpublished_failures',{}).items():
+                    if fr.get('cases',{}).get(case)==entry.get('verdict'):self.record_verdict(case,'failed',fr['tip'],entry.get('result'))
+                fr=self.final()
         if fr.get("mode") != "rounds" or fr.get("phase") == "done":
             return fr
         if fr.get("phase") == "sweep" and not self.sweep_left(fr):
             fr = self.end_sweep()
-        if fr.get("phase") == "fix":
+        if fr.get("phase") == "fix" and not prepublication_audit.pending(fr):
             self.reverify_stale_held(tip)   # row 132: before any held failure goes to a writer
         held = rj(self.held_file, {})
-        if fr.get("phase") == "fix" and held and not self.paused():
+        if fr.get("phase") == "fix" and held and not self.paused() and not prepublication_audit.pending(fr):
             # failures kept held by a deliberate pause (row 123) are released once it is lifted
             wj(self.held_file, {})
             for case, entry in sorted(held.items()):
@@ -1345,6 +1369,8 @@ class Pipeline:
         recheck, every tracked case is passed, closed WITH evidence or an owner question, and no case at all is unclean."""
         fr, st, leases, held = self.final(), self.recheck(), self.all_leases(), rj(self.held_file, {})
         out = []
+        import prepublication_audit
+        if prepublication_audit.pending(fr):out.append("candidate audit awaits exact genuine publication")
         if self.paused():
             out.append(f"deliberate pause: {self.paused().get('why') or 'owner pause'}")
         if fr.get("phase") != "done":

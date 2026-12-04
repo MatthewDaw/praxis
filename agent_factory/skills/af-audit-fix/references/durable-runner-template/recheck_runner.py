@@ -425,6 +425,9 @@ class Runner:
                 break
             lanes.append(lane)
             available -= int(self.cfg["extra_lane_stack_mb"])
+        import prepublication_audit
+        fr=self.p.final()
+        if prepublication_audit.pending(fr):lanes=[n for n in lanes if str(n) in fr["unpublished_audit"].get("lanes",[])]
         return lanes
 
     # ---- final pass in rounds ----------------------------------------------------------------------------

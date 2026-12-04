@@ -116,7 +116,10 @@ def _git(tree, *args):
 def admission(p, case, *, mem_mb, gate_mb=3000, headroom_mb=2000, landing_tree=None):
     """(allowed, reason, evidence); missing/malformed proof defaults held during a sweep."""
     if p.pause_file.exists(): return False, "deliberate pause", {}
+    import integration_source_hold,prepublication_audit
+    if integration_source_hold.active(p.root):return False,"bounded integration source hold",{}
     fr = p.final()
+    if prepublication_audit.pending(fr):return False,"candidate audit awaits exact genuine publication",{}
     if fr.get("phase") != "sweep": return True, "normal fix phase", {}
     if fr.get("mode") != "rounds": return False, "unknown sweep mode", {}
     try:
