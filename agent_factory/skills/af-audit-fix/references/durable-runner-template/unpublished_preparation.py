@@ -16,6 +16,7 @@ def validate(control,final,packet,canonical_lease_hash,stamp):
     if final.get('cases',{}).get(cid)!=row:raise ValueError('failure receipt changed')
     registered=(run==final.get('run')and final.get('registered')is True)or any(x.get('registered')is True and x.get('run')==run and cid in x.get('ids',[])for x in final.get('aux_runs',[]))
     if not registered or packet.get('canonical_lease_sha256')!=canonical_lease_hash:raise ValueError('registered observation and unchanged canonical lease required')
+    if type(control.get('critical_lane'))is not int or control['critical_lane']<1:raise ValueError('configured critical lane required')
     if type(control.get('max_workers'))is not int or not 1<=control['max_workers']<=6:raise ValueError('bounded writer count required')
     return sha
 
@@ -40,8 +41,11 @@ def bind_worker(rq,case,ctx):
     if git('rev-parse','HEAD')!=sha or git('branch','--show-current')!=ctx['branch']:raise ValueError('quarantine worktree/source differs')
     # A fresh caller must separately prove critical readiness and the normal projected floor.
     ready=root/control['critical_ready_receipt']['path']
-    proof=read(ready)
-    if digest(ready)!=control['critical_ready_receipt']['sha256']or proof.get('ready')is not True or proof.get('source')!=sha or str(proof.get('lane'))!='2' or proof.get('cold_reservation_released')is not True:raise ValueError('critical readiness/reservation release proof required')
+    proof=read(ready);checked=proof.get('checked_at');stamp=time.time()
+    if type(checked)not in(int,float)or not math.isfinite(checked)or not 0<=stamp-checked<=30:raise ValueError('fresh current critical readiness proof required')
+    current_source=subprocess.check_output(['git','-C',str(root/'lanes'/str(control['critical_lane'])/'target'),'rev-parse','HEAD'],text=True).strip()
+    if current_source!=sha:raise ValueError('current critical source changed')
+    if digest(ready)!=control['critical_ready_receipt']['sha256']or proof.get('ready')is not True or proof.get('source')!=sha or str(proof.get('lane'))!=str(control['critical_lane']) or proof.get('cold_reservation_released')is not True:raise ValueError('critical readiness/reservation release proof required')
     if control['expires']-time.time()<90:raise ValueError('insufficient bounded preparation time')
     balance=rq.rj(root/'shared/balance.json',{});floor=max(rq.MEM_FLOOR_MB,int(balance.get('mem_floor_mb',rq.MEM_FLOOR_MB)))+rq.warming_recheck_reserve_mb(balance)
     live=rq.running_workers()

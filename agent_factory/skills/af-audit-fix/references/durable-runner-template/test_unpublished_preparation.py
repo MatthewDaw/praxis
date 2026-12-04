@@ -2,7 +2,7 @@ import unittest,copy
 from unpublished_preparation import validate
 class Quarantine(unittest.TestCase):
  def setUp(self):
-  self.c=dict(schema=1,enabled=True,owner_authorized=True,created=100,expires=1000,source='a'*40,round=14,max_workers=1);self.row=dict(build='a'*40,round=14,verdict='failed',run='aux');self.f=dict(tip='a'*40,round=14,unpublished_audit={'accepted':False},cases={'A':self.row},aux_runs=[dict(run='aux',registered=True,ids=['A'])]);self.p=dict(case_id='A',source='a'*40,verdict=self.row,canonical_lease_sha256='h',case={'result':dict(build='a'*40,status='failed',evidence=['actual'])})
+  self.c=dict(schema=1,enabled=True,owner_authorized=True,created=100,expires=1000,source='a'*40,round=14,max_workers=1,critical_lane=2);self.row=dict(build='a'*40,round=14,verdict='failed',run='aux');self.f=dict(tip='a'*40,round=14,unpublished_audit={'accepted':False},cases={'A':self.row},aux_runs=[dict(run='aux',registered=True,ids=['A'])]);self.p=dict(case_id='A',source='a'*40,verdict=self.row,canonical_lease_sha256='h',case={'result':dict(build='a'*40,status='failed',evidence=['actual'])})
  def call(self):return validate(self.c,self.f,self.p,'h',200)
  def test_exact_observed_failure(self):self.assertEqual(self.call(),'a'*40)
  def test_disabled_or_unbounded(self):
@@ -25,8 +25,8 @@ class Quarantine(unittest.TestCase):
 class BindIsolation(unittest.TestCase):
  def fixture(self):
   import tempfile,json,time,types,hashlib
-  self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);root=__import__('pathlib').Path(self.temp.name);(root/'shared').mkdir();ready=root/'shared/ready.json';ready.write_text(json.dumps(dict(ready=True,source='a'*40,lane='2',cold_reservation_released=True)))
-  control=dict(expires=time.time()+300,max_workers=1,critical_ready_receipt=dict(path='shared/ready.json',sha256=hashlib.sha256(ready.read_bytes()).hexdigest()))
+  self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);root=__import__('pathlib').Path(self.temp.name);(root/'shared').mkdir();ready=root/'shared/ready.json';ready.write_text(json.dumps(dict(ready=True,source='a'*40,lane='2',cold_reservation_released=True,checked_at=time.time())))
+  control=dict(expires=time.time()+300,max_workers=1,critical_lane=2,critical_ready_receipt=dict(path='shared/ready.json',sha256=hashlib.sha256(ready.read_bytes()).hexdigest()))
   packet=dict(case_packet={'id':'A'},canonical_lease=dict(attempts=2,state='landed',auto_handson_active=True,owner_hands_on=True))
   ctx=dict(root=root,namespace=root/'quarantine',tree=root/'tree',sha='a'*40,branch='audit-preparation/a',control=control,packet=packet)
   def read(p,d):return json.loads(p.read_text())if p.exists()else d
@@ -38,7 +38,7 @@ class BindIsolation(unittest.TestCase):
  def run_bind(self,rq,ctx):
   from unittest.mock import patch
   from unpublished_preparation import bind_worker
-  with patch('subprocess.check_output',side_effect=['a'*40+'\n','audit-preparation/a\n']):return bind_worker(rq,'A',ctx)
+  with patch('subprocess.check_output',side_effect=['a'*40+'\n','audit-preparation/a\n','a'*40+'\n']):return bind_worker(rq,'A',ctx)
  def test_capped_attempt_is_preserved_and_hands_on_disabled(self):
   rq,ctx=self.fixture();before=copy.deepcopy(ctx['packet']);result=self.run_bind(rq,ctx);self.assertEqual(result['attempts'],2);self.assertFalse(result['owner_hands_on']);self.assertFalse(result['auto_handson_active']);self.assertEqual(ctx['packet'],before);self.assertFalse((ctx['root']/'canonical-leases').exists());self.assertEqual(rq.AL.WORK,ctx['tree'])
   for hook in ('finish','pipeline','use_stack','kick_gate_steps'):
@@ -52,4 +52,14 @@ class BindIsolation(unittest.TestCase):
   import time
   rq,ctx=self.fixture();ctx['control']['expires']=time.time()+60
   with self.assertRaises(ValueError):self.run_bind(rq,ctx)
+ def test_stale_ready_proof_or_current_target_drift_refuses(self):
+  import json,hashlib,time
+  from unittest.mock import patch
+  from unpublished_preparation import bind_worker
+  rq,ctx=self.fixture();p=ctx['root']/'shared/ready.json';proof=json.loads(p.read_text());proof['checked_at']=time.time()-31;p.write_text(json.dumps(proof));ctx['control']['critical_ready_receipt']['sha256']=hashlib.sha256(p.read_bytes()).hexdigest()
+  with self.assertRaises(ValueError):self.run_bind(rq,ctx)
+  rq,ctx=self.fixture()
+  with patch('subprocess.check_output',side_effect=['a'*40+'\n','audit-preparation/a\n','b'*40+'\n']):
+   with self.assertRaises(ValueError):bind_worker(rq,'A',ctx)
+  self.assertFalse(ctx['namespace'].exists())
 if __name__=='__main__':unittest.main()
