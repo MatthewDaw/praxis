@@ -791,6 +791,12 @@ SCENARIOS += _junit_pair.SCENARIOS
 _early_integration = load(HERE, "replay_early_integration_scenarios")
 SCENARIOS += _early_integration.SCENARIOS
 
+_input_reuse = load(HERE, "replay_input_reuse_scenarios")
+SCENARIOS += _input_reuse.SCENARIOS
+
+_contract_pair = load(HERE, "replay_contract_proof_scenarios")
+SCENARIOS += _contract_pair.SCENARIOS
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
