@@ -777,6 +777,10 @@ SCENARIOS += _lane_handoff.SCENARIOS
 _unit_content = load(HERE, "replay_unit_content_scenarios")
 SCENARIOS += _unit_content.SCENARIOS
 
+# Committed main-document transitions release only older request lifetimes.
+_navigation_readiness = load(HERE, "replay_nav_readiness_scenarios")
+SCENARIOS += _navigation_readiness.SCENARIOS
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
