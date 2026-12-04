@@ -399,6 +399,34 @@ def dep_settled(status, kind) -> bool:
 
 
 
+def consolidation_obligations(rows):
+    """Flatten independent obligations; duplicate or malformed identities never erase work."""
+    out, seen = [], set()
+    def visit(row, child=False):
+        if not isinstance(row, dict):
+            raise ValueError("obligation is not an object")
+        iid = row.get("id")
+        if not isinstance(iid, str) or not iid.strip() or iid != iid.strip() or any(c.isspace() for c in iid):
+            raise ValueError("obligation has invalid id")
+        if iid in seen:
+            raise ValueError("duplicate obligation id: " + iid)
+        seen.add(iid)
+        if ("required" in row and type(row["required"]) is not bool) or (child and "required" not in row):
+            raise ValueError("obligation has invalid required flag: " + iid)
+        if not isinstance(row.get("status"), str) or not row["status"].strip():
+            raise ValueError("obligation has invalid status: " + iid)
+        out.append(row)
+        if "supplementary_obligations" in row:
+            children = row["supplementary_obligations"]
+            if not isinstance(children, list):
+                raise ValueError("supplementary_obligations is not a list: " + iid)
+            for supplement in children:
+                visit(supplement, True)
+    for row in rows:
+        visit(row)
+    return out
+
+
 def consolidation_rows(path) -> list[dict]:
     """Read the shared queue strictly. Corrupt or ambiguous state must never become an empty queue."""
     path = Path(path)

@@ -1340,7 +1340,7 @@ class Pipeline:
         try:
             with (self.sh / "hotspots.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_SH)
-                rows = campaign_core.consolidation_rows(queue)
+                rows = campaign_core.consolidation_obligations(campaign_core.consolidation_rows(queue))
         except (OSError, ValueError) as exc:
             return [f"consolidation queue unreadable or malformed: {exc}"]
         out = [f"required consolidation {i}: missing queue row" for i in sorted(expected - {r["id"] for r in rows})]

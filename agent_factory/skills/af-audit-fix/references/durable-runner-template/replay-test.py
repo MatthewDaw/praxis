@@ -798,6 +798,9 @@ _contract_pair = load(HERE, "replay_contract_proof_scenarios")
 SCENARIOS += _contract_pair.SCENARIOS
 
 
+_supplements = load(HERE, "replay_consolidation_supplement_scenarios")
+SCENARIOS += _supplements.SCENARIOS
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bindir", default=str(HERE))
