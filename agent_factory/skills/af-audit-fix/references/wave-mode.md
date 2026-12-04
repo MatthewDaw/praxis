@@ -56,3 +56,30 @@ targets, the metrics command); everything else is generic.
 12 workers, each one Codex turn of 4-14 minutes (worker wall 9-19 min including the typecheck queue); 12/12 removed every listed
 finding in their files (about 40 complexity, 50 long-function, 10 oversized-file and 25 escape findings). Mechanical phase: dead code
 378 -> 22 (rest = knip false positives and aliases, handled by one batch or justified), 44 files split move-only.
+
+## Revised the same day: land per branch, budget memory, never merge a whole wave
+
+What the first hours taught (MVPVU, 2026-12-04), in the order it cost time:
+
+- **A whole-wave merge gate is a barrier.** One wave of 13 branches plus the codemod failed its gate twice (13 path-scanning guard
+  tests, then 9 more) and nothing landed for 80 minutes while every later wave waited on its base. Land **each worker branch alone**:
+  cherry-pick its own commits onto the trunk tip, gate it alone (tsc of the touched workspaces, `vitest related` on its files plus the
+  source-scanning tests, debt eslint on its files), several gates in parallel, then land under a short land lock (regenerate the
+  baselines, fast-forward). One bad branch can no longer hold the others.
+- **`vitest related` never selects source-scanning tests** (allow-lists, registries, architecture censuses read the tree; they do not
+  import what they check). Those are exactly what moved code breaks. Always add them (`git grep -l readdirSync|readFileSync|glob` over the
+  test files), in the worker's self-check and in every gate.
+- **A passing gate is not a landing.** The baseline regeneration can still refuse (a clone total rises, a dead-code count rises). Give the
+  ratchet its own repair turn, distinct from the gate's; a lost update-ref race replays on the new tip; a conflict defers. Keep this
+  decision a pure, tested function (`land_step`) -- the first version dropped four branches whose gates had passed.
+- **Pre-existing baseline debt poisons per-branch ratchets.** An undeclared dependency (`zod` imported by 125 API files, unlisted) made
+  every new extracted module that imports it a "new" dead-code finding. Land the mechanical fixes (declare dependencies) FIRST, alone.
+- **Budget real memory, not a worker count.** 16 headless workers plus gates exhausted a 24 GB WSL VM and the host had to restart it.
+  Now: every wave process runs in one systemd slice (`MemoryHigh 14G / MemoryMax 16G`); a worker is admitted only with MemAvailable >=
+  4 GB + 1 GB (measured RSS of a headless Claude worker: ~0.2-0.4 GB, children included ~1 GB), gates with 4 GB + 2.5 GB; hard maximum 8
+  workers at MemoryMax 1.5G; compilers, vitest and jscpd run in their own capped `systemd-run --scope` (out of the worker's cgroup) and
+  wait for memory; a wave memguard stops the NEWEST worker (never a gate) below 3 GB and requeues it uncharged.
+- **Engine switch in one place.** Workers read the run's `engine.json` (Claude Sonnet default, Opus only for a batch that failed twice);
+  per worker: 4-13 min, 11-17 findings removed, about $1.
+- **Never let a reset move a branch.** Integration trees must `checkout --detach` before resetting; a `reset --hard` with a member branch
+  checked out silently rewound that branch.

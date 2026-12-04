@@ -1,4 +1,4 @@
-# Wave mode (debt-campaign/wave) -- MVPVU instance; generic notes in ../wave-mode.md
+# Wave mode (debt-campaign/wave)
 
 The MVPVU debt cleanup runner since 2026-12-04. It replaced the per-chunk campaign (2-4 LLM turns, each with its
 own full private gate on its own lane stack: about 1 metric unit per hour). The per-chunk campaign is paused
@@ -66,3 +66,13 @@ for a plain compiler run. `poll_s` defaults to 10 seconds. Partial launches resu
 failed integration admission returns the wave to the worker queue for retry. Dedupe repairs restore protected files and tests from HEAD,
 including staged changes, and remove newly added protected files before committing. Doctor controls and the frozen-source compiler
 benchmark are in `debt-campaign/doctor/dr-20261204T125136/wave-recovery/` (46.097s plain, 42.942s warm; identical diagnostics).
+
+Worker admission refills spare slots across waves (default: plan when at least four slots are free), rather than waiting for the slowest
+worker. `workers` caps active worker services globally; `max_pending` still caps pending waves. Partial waves retain their `queued` batch IDs
+and cannot integrate until every queued batch has launched and finished. Each launch retains `min_mem_mb` and reserves an additional
+`worker_admission_mb` (default 512 MB) per new process. Compiler slots and all integration checks still apply.
+
+`gate_vitest_workers` (default 4; config 10) sets vitest's worker count for gate and base-cache full suites (forks are ~200 MB; the
+2026-12-04 base apps/web suite, 7424 tests, ran in 275 s at 10). `coalesce_waves` (default on) only matters with `queue: false`: a
+whole-wave integration then also takes later finished pending waves on the same base (phase `absorbed`, files stay held; the loop
+returns them to `workers` if the absorbing unit dies). Controls: `debt-campaign/doctor/dr-20261204T1330-vitestw/test_coalesce.py`.
