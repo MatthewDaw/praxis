@@ -74,7 +74,7 @@ DEFAULTS = {
              "test_re": r"\.(test|spec)\.[cm]?[jt]sx?$|/tests?/|/__tests__/"},
 }
 
-ACTIVE = ("new", "retry", "running", "candidate")
+ACTIVE = ("new", "retry", "running", "candidate", "prepared")
 SETTLED_OK = ("passed", "closed", "needs-design")
 CNR = "closed-cannot-reproduce"
 _NOT_A_FAILURE = re.compile(r"refunded|usage limit|infrastructure|not charged|hands-on|released to the pipeline|"
@@ -809,20 +809,64 @@ class Pipeline:
                 data.pop(str(lane), None)
             wj(self.recheck_warmup, data)
 
+    def writer_preparation_context(self) -> dict | None:
+        """Host validates source ownership; opt-in does not release stack/gate holds."""
+        import early_audit
+        if not early_audit.work_hold(self.root):
+            return None
+        control = rj(self.sh / "writer-preparation-control.json", {})
+        if control.get("enabled") is not True:
+            return None
+        try:
+            data = early_audit.validate(self.root, early_audit.read(self.sh / "early-audit-overlap.json"), source=True)
+            if data.get("phase") == "active" and data.get("sha") == control.get("sha"):
+                return data
+        except (ValueError, OSError, KeyError, TypeError):
+            pass
+        return None
+
+    def source_preparation_allowed(self, case: str) -> bool:
+        import writer_preparation
+        return (not self.lease(case).get("owner_hands_on")
+                and writer_preparation.eligible(self.handoff(case), self.writer_preparation_context()))
+
+    def record_writer_preparation(self, case, turn, ref, files, source_sha, started, stamp, total_s):
+        """Call only after the host archived claimed edits at an immutable owned ref."""
+        import writer_preparation
+        if not self.source_preparation_allowed(case):
+            raise ValueError("source-only preparation lacks validated frozen evidence")
+        updated = writer_preparation.complete(self.lease(case), turn, ref, files, source_sha, started, stamp, total_s)
+        wj(Path(turn) / "preparation.json", updated["preparation"])
+        self.save_lease(case, updated)
+        return updated
+
+    def start_prepared_continuation(self, case, total_s):
+        import early_audit, writer_preparation
+        lease = self.lease(case)
+        if early_audit.work_hold(self.root) or not writer_preparation.continuation(lease, total_s):
+            raise ValueError("prepared continuation requires released stack and same attempt/time budget")
+        lease["state"] = "running"
+        lease["preparation"]["phase"] = "verifying"
+        self.save_lease(case, lease)
+        return lease
+
     # ---- writer count by memory ------------------------------------------------------------------
     def writers_allowed(self, mem_available_mb: int, running: int, sweep_running: bool = False) -> int:
         """New writers per wake, reserving warming extra stacks before each writer's projected share.
         A configured streaming sweep permits preparation; stack/owner/disk pauses still hold it."""
         import early_audit
-        if early_audit.work_hold(self.root):
+        preparation = early_audit.work_hold(self.root)
+        if preparation and self.writer_preparation_context() is None:
             return 0
         w = self.cfg["writers"]
         sweep_running = sweep_running or self.final().get("phase") == "sweep"
         reserve = self.warming_recheck_reserve_mb()
         if reserve is None or (sweep_running and not self.stream_sweep_failures_on()) or self.stack_held() or self.paused() or (self.sh / "repair-paused").exists() or (self.sh / "disk-paused").exists():
             return 0
-        room = max(0, (mem_available_mb - reserve - w["floor_mb"]) // w["per_writer_mb"])
-        return int(max(0, min(w["max"] - running, w["starts_per_wake"], room)))
+        floor = max(4500, w["floor_mb"]) if preparation else w["floor_mb"]
+        room = max(0, (mem_available_mb - reserve - floor) // w["per_writer_mb"])
+        limit = min(2, w["max"]) if preparation else w["max"]
+        return int(max(0, min(limit - running, w["starts_per_wake"], room)))
 
     # ---- triage: re-check old failures on the current tip before repairing them -----------------
     def triage(self, cases: list[str]) -> list[str]:

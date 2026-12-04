@@ -805,6 +805,10 @@ _browser_content = load(HERE, "replay_browser_content_scenarios")
 SCENARIOS += _browser_content.SCENARIOS
 
 
+_writer_preparation = load(HERE, "replay_writer_preparation_scenarios")
+SCENARIOS += _writer_preparation.SCENARIOS
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bindir", default=str(HERE))

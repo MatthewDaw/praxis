@@ -290,7 +290,8 @@ def gather(K, since):
     capacity = [r for r in read_jsonl(K.C / "capacity.jsonl") if float(r.get("ts") or 0) >= since]
     engine = [r for r in read_jsonl(K.SH / "engine/events.jsonl") if float(r.get("ts") or 0) >= since]
     queued_scope, orphan = queued_scope_waits(K, st, logs), orphan_gates(K, st)
-    return {"worker_memory": managed_worker_memory(K,time.time()), "browser_serial": browser_serial(st, since, time.time()), "campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
+    import writer_preparation
+    return {"writer_preparation_waits": writer_preparation.waits(K.A, since, time.time()), "worker_memory": managed_worker_memory(K,time.time()), "browser_serial": browser_serial(st, since, time.time()), "campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
             "conc": list(K.CONCURRENCY), "state_conc": st.get("concurrency"), "lanes": {"reserved": list(K.RESERVED_LANES), "held": sorted(K.lane_holders(st))}}
 
 
@@ -351,6 +352,9 @@ def analyze(d, window_s, now):
     rep = {"window_h": window_s / 3600.0, "by_item": {}, "by_kind": {}, "flags": [], "notes": []}
     wl = f"{window_s / 3600:g}h"
     flags = rep["flags"]
+    rep['writer_preparation_waits'] = d.get('writer_preparation_waits', [])
+    for row in rep['writer_preparation_waits']:
+        flags.append(f"FLAG WRITER_PREPARATION_HOLD [{wl}] case {row['case']}: source-bound accepted failure held {row['waited_s']}s behind occupied verification lane -> fix: source-only-preparation (reserve model/warming memory; retain unverified owned WIP; same attempt/time budget; browser and landing gates remain mandatory)")
     import worker_memory
     rep['dependency_copies']=worker_memory.dependency_copies(d.get('worker_memory',[]),since,now)
     for row in rep['dependency_copies']:

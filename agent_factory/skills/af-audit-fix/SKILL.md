@@ -386,3 +386,5 @@ prerequisite can move an earlier blocked verdict into the retry queue. The ETA
 uses up to 20 recent timed original verdicts and needs at least four spread over
 five minutes. Report an unknown full-audit ETA while dependency waits are open.
 Estimates cover the initial audit only.
+
+Source preparation can overlap a frozen final browser gate only through explicit exact-source writer-preparation admission. Preserve the browser lane and publication holds, memory reservations, unverified owned WIP refs and the same charged attempt/aggregate model-time budget. A prepared lease remains unfinished; actual browser verification and normal gates precede publication and strict completion. See `references/durable-runner-template/writer_preparation.py` and incident191.
