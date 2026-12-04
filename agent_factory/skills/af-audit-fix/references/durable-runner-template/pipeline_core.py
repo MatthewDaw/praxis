@@ -1406,6 +1406,21 @@ class Pipeline:
             return [f"required consolidation landing configuration invalid: {exc}"]
         for row in required:
             why = []
+            if row.get("repair_transition"):
+                # The retained original failed row never takes an ordinary done shortcut.
+                # Re-read the complete sealed corrected-source proof, including queue links.
+                try:
+                    import final_repair as repair
+                    repair_cfg = repair.configuration(self.root)
+                    if ((self.root / repair_cfg["repo_dir"]).resolve() != repo.resolve()
+                            or repair_cfg["target_branch"] != ref):
+                        raise ValueError("repair completion target configuration differs")
+                    if repair.retained_obligation_closed(self.root, row):
+                        continue
+                except Exception:
+                    pass
+                out.append(f"required consolidation {row['id']}: retained failed final replacement is not proven")
+                continue
             if row["id"] in expected and row.get("required") is False:
                 why.append("required campaign handoff was downgraded to optional")
             if row.get("status") != "done":

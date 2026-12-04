@@ -40,6 +40,7 @@ def protected(root, st, state=unit_state):
     """
     root=Path(root); p=root/'shared/final-browser-leases.json'
     result={'protected':set(),'errors':[]}
+    corrected=False
     if not p.exists(): return result
     try:
         d=json.loads(p.read_text()); lanes=d['lanes']
@@ -51,6 +52,13 @@ def protected(root, st, state=unit_state):
         owned_dirs={str(Path(t['dir']).resolve()) for t in it.get('turns',[])}
         if it.get('gate_wait',{}).get('dir'): owned_dirs.add(str(Path(it['gate_wait']['dir']).resolve()))
         if str(td.resolve()) not in owned_dirs: raise ValueError('unowned evidence directory')
+        corrected_path=root/'shared/corrected-final-lease.json'
+        if corrected_path.exists():
+            correction=json.loads(corrected_path.read_text())
+            if correction.get('sha')==d['sha'] and correction.get('tree')==str(tree) and correction.get('turn_dir')==str(td) and lanes=={'5':correction.get('unit')}:
+                import corrected_final
+                if not hasattr(corrected_final,'authorization') or not corrected_final.authorization(root,d['sha'],tree,td,state=state):raise ValueError('corrected final exact-source authorization absent')
+                corrected=True
         units=[d['parent_unit'],*lanes.values()]
         for unit in units:
             if not re.fullmatch(re.escape(JOB_PREFIX)+r'[a-z0-9-]+\.service',unit): raise ValueError('foreign unit')
@@ -71,11 +79,18 @@ def protected(root, st, state=unit_state):
             units.append(unit)
         states=[state(u) for u in units]
         if 'unknown' in states: raise ValueError('unit state unknown')
-        if all(s=='inactive' for s in states): result['protected'].clear()
+        if all(s=='inactive' for s in states):
+            result['protected'].clear()
+            marker=root/'shared/early-audit-overlap.json'
+            overlap=json.loads(marker.read_text()) if marker.exists() else {}
+            if not corrected and overlap.get('pending_corrected_final'):
+                import final_supersession
+                final_supersession.pending(root,overlap,d,{})
+                result['protected'].add('5')
         else:
             if not (root/'shared/deliberate-pause.json').exists():
                 import early_audit
-                if not early_audit.authorization(root,d['sha'],tree,td): raise ValueError('audit is not paused or sourcebound early overlap authorized')
+                if not corrected and not early_audit.authorization(root,d['sha'],tree,td): raise ValueError('audit is not paused or authorized for exact-source overlap')
             import base_cache
             base_cache.candidate_identity(tree,d['sha'])
             branches=[it['branch']]
@@ -91,7 +106,7 @@ def protected(root, st, state=unit_state):
     try:
         marker=root/'shared/early-audit-overlap.json'
         data=json.loads(marker.read_text()) if marker.exists() else {}
-        if data.get('browser_partial_releases'):
+        if not corrected and data.get('browser_partial_releases'):
             import final_partial
             result['protected'].difference_update(final_partial.released(root,data))
     except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:

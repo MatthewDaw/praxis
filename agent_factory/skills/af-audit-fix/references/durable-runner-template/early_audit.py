@@ -67,7 +67,7 @@ def authorization(root,sha,tree,td=None):
  p=Path(root)/'shared/early-audit-overlap.json'
  if not p.exists():return False
  data=read(p)
- if data.get('phase')=='released' or data.get('browser_retirement',{}).get('phase') in ('prepared','retired'):return False
+ if data.get('browser_supersession') or data.get('phase')=='released' or data.get('browser_retirement',{}).get('phase') in ('prepared','retired'):return False
  data=validate(root,data)
  if data['sha']!=sha or Path(data['tree']).resolve()!=Path(tree).resolve() or (td is not None and Path(data['turn_dir']).resolve()!=Path(td).resolve()):raise ValueError('early overlap source/turn differs')
  return True
@@ -219,6 +219,10 @@ def drive(root,*,dry=False,campaign_locked=False):
   if not dry and data['phase']=='active':
    if cfg.get('result_stream_unit'):ensure_stream(root,cfg)
    if cfg.get('retire_failed_browser_resources') is True:
+    if data.get('browser_supersession'):
+     import final_supersession
+     final_supersession.selected(root,data,cfg)
+     return {'phase':'pending-corrected-final','why':'sealed partial predecessor; pending required corrected full'}
     import early_resources
     if data.get('browser_recovery_request'):
      import final_partial

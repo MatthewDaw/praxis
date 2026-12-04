@@ -20,7 +20,7 @@ def _sha(value):
     return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value) is not None
 
 
-def preparation_admission(items, producers, *, census_known, early_snapshot=None, transition_ids=("final-gate", "merge-landing")):
+def preparation_admission(items, producers, *, census_known, early_snapshot=None, failed_snapshot=None, transition_ids=("final-gate", "merge-landing")):
     """Return blockers before isolated preparation, without waiting for a sweep.
 
     verified_source_sha/production_ready are authoritative receipt-validator
@@ -30,7 +30,7 @@ def preparation_admission(items, producers, *, census_known, early_snapshot=None
     blockers = []
     if census_known is not True or not isinstance(items, dict) or not isinstance(producers, list) or not producers:
         return ["producer/transition census unknown"]
-    if not verified_early_snapshot(early_snapshot):
+    if not verified_early_snapshot(early_snapshot) and not verified_failed_preparation(failed_snapshot):
         for key in transition_ids:
             if not isinstance(items.get(key), dict) or items[key].get("status") != "done":
                 blockers.append("waiting final transition: " + key)
@@ -86,7 +86,7 @@ def publication_boundary_ready(final_state, windows, *, census_known):
 
 def publication_plan(final_state, windows, *, census_known, owner_unit, expected_owner_unit, owner_state,
                      aggregate_sha, aggregate_verified, expected_tip, observed_tip, owner_pause,
-                     current_hold_bytes=None, prior_receipt=None, final_transition_closed=None, stamp):
+                     current_hold_bytes=None, prior_receipt=None, final_transition_closed=None, repair_publication=None, stamp):
     """Plan a 300s owned hold only at the actual gated publication boundary.
 
     Caller holds final/landing/queue locks, supplies freshly observed facts, then
@@ -99,7 +99,7 @@ def publication_plan(final_state, windows, *, census_known, owner_unit, expected
             or not _sha(aggregate_sha) or aggregate_verified is not True
             or not _sha(expected_tip) or not _sha(observed_tip)):
         raise ValueError("publication identity/source/authorization unknown")
-    if final_transition_closed is not True:
+    if final_transition_closed is not True and not verified_failed_publication(repair_publication, aggregate_sha, expected_tip):
         return {"status": "waiting-full-final-closure"}
     if observed_tip != expected_tip:
         raise ValueError("landing tip changed; rebuild/re-gate aggregate before publication")
@@ -175,3 +175,67 @@ def read_published_preparation(root, unit_state):
                 source_clean=True,published_ancestor=True,cheap_tiers_passed=True,required_queue_bound=True,registered_parent=True,
                 publication_receipt_bound=True,allows_publication=False,marker_sha256=hashlib.sha256(marker.read_bytes()).hexdigest(),
                 publication_receipt_sha256=hashlib.sha256(receipt_path.read_bytes()).hexdigest())
+
+
+def verified_failed_publication(facts, aggregate_sha, expected_tip):
+    """Only the fresh sealed-reader output can replace a failed-final dependency.
+
+    Call read_failed_publication under the existing publication locks; never build
+    these authority facts from model declarations or source-summary booleans.
+    This grants repair publication, never global completion.
+    """
+    return (isinstance(facts, dict) and facts.get('validated') is True
+            and facts.get('aggregate_sha') == aggregate_sha and facts.get('publication_base_sha') == expected_tip
+            and _sha(facts.get('old_sha')) and facts['old_sha'] != aggregate_sha
+            and facts.get('full_final_pending') is True and facts.get('old_row_retained') is True
+            and facts.get('required_replacement') is True and facts.get('old_native_lineage_verified') is True
+            and isinstance(facts.get('failed_ids'), list) and bool(facts['failed_ids'])
+            and len(facts['failed_ids']) == len(set(facts['failed_ids']))
+            and isinstance(facts.get('expected_cases'), int) and facts['expected_cases'] >= len(facts['failed_ids'])
+            and re.fullmatch(r'[a-f0-9]{64}', facts.get('transition_sha256', '')) is not None)
+
+
+def read_failed_publication(root, run, unit_state):
+    """Re-read native lineage, all idle owners, exact gates/CAS and durable queue."""
+    import final_repair as R
+    root, run = Path(root).resolve(), Path(run).resolve()
+    request = R.read(run/'approved-request.json');ref = request['failed_final_repair_transition']
+    if not R.publication_ready(root, run, unit_state):
+        raise ValueError('sealed failed-final publication proof refused')
+    path, _ = R.artifact(root, ref)
+    d, old, new, failed, expected = R.validate(root, path, run, publication=True, state=unit_state)
+    return dict(validated=True,aggregate_sha=d['aggregate_sha'],publication_base_sha=d['publication_base_sha'],
+                old_sha=d['old_sha'],full_final_pending=True,old_row_retained=old.get('status')!='done',
+                required_replacement=new.get('required') is True,old_native_lineage_verified=True,
+                failed_ids=failed,expected_cases=len(expected),transition_sha256=ref['sha256'])
+
+
+def read_failed_preparation(root, unit_state):
+    """Complete failed native census admits isolation; no queue or source writes."""
+    import final_repair as R
+    return dict(R.preparation_ready(root, unit_state), validated=True)
+
+
+def corrected_full_final_closed(root, unit_state):
+    """Strict global transition still needs actual replacement full PASS and merge."""
+    try:
+        import final_repair as R
+        root = Path(root);cfg = R.configuration(root)
+        items = R.read(root/cfg['campaign_dir']/'state.json')['items']
+        if not all(items.get(k,{}).get('status')=='done' for k in ('final-gate','merge-landing')):
+            return False
+        rows = R.queue(root);old = [r for r in rows.values() if r.get('repair_transition')]
+        return bool(old) and all(R.retained_obligation_closed(root, row, state=unit_state) for row in old)
+    except (OSError,ValueError,KeyError,TypeError):
+        return False
+
+
+def verified_failed_preparation(facts):
+    """Actual sealed old census admits isolation without claiming a positive."""
+    return (isinstance(facts, dict) and facts.get('validated') is True
+            and facts.get('kind') == 'completed-failed-final-isolation' and _sha(facts.get('sha'))
+            and facts.get('allows_publication') is False and facts.get('full_final_pending') is True
+            and isinstance(facts.get('failed_test_ids'), list) and bool(facts['failed_test_ids'])
+            and len(facts['failed_test_ids']) == len(set(facts['failed_test_ids']))
+            and isinstance(facts.get('expected_cases'), int) and facts['expected_cases'] >= len(facts['failed_test_ids'])
+            and re.fullmatch(r'[a-f0-9]{64}',facts.get('preparation_receipt_sha256','')) is not None)
