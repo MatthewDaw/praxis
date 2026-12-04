@@ -223,4 +223,22 @@ def sc_early_stream_accepted_results(e):
       else:raise AssertionError('invalid source streamed')
       assert not run.called
 
-SCENARIOS=[sc_early_failed_resources,sc_early_cheap_failure_separation,sc_early_stream_accepted_results,sc_cold_prepare_sparse_hardlinks,sc_worker_memory_cap,sc_early_overlap_normal_tick_activation,sc_early_overlap_real_attached_publication,sc_early_overlap_shared_holds_and_driver_hook]
+
+def sc_checker_history_role_admission(e):
+    P=e.mod('checker_policy')
+    with tempfile.TemporaryDirectory() as temp:
+     root=Path(temp);(root/'shared/repair-leases').mkdir(parents=True);cfg={'model':'sonnet','checker_policy':{'default_model':'sonnet','hard_repeat_role':'audit-checker-hard','hard_repeat_model':'opus'}}
+     assert P.select(root,['C'],cfg,{'kind':'api-loop'},[])['model']=='sonnet'
+     p=root/'shared/repair-leases/C.json';p.write_text(json.dumps({'attempts':1,'converge':True}));assert P.select(root,['C'],cfg,{},[])['role']=='audit-checker'
+     for history in [{'attempts':2},{'converge_stops':1},{'auto_handson_turns':1},{'owner_hands_on':True}]:
+      p.write_text(json.dumps(history));result=P.select(root,['C'],cfg,{},[]);assert result['role']=='audit-checker-hard' and result['model']=='opus' and result['hard_cases']==['C']
+     p.write_text('{');assert P.select(root,['C'],cfg,{},[])['role']=='audit-checker'
+     assert P.select(root,['C'],{'model':'sonnet'},{'kind':'api-loop'},[])['model']=='haiku','unconfigured legacy policy changed'
+     assert P.select(root,['C'],{'model':'sonnet'},{'kind':'api-loop'},[{'force_sonnet':True}])['model']=='sonnet'
+    calls=[]
+    engine=types.SimpleNamespace(engine_for=lambda role:calls.append(('resolve',role)) or 'codex',sandbox_binds=lambda roles:(calls.append(('bind',roles)) or (['ro'],['rw'])),wrap=lambda role,chosen:calls.append(('wrap',role,chosen)) or ['wrapper','--role',role])
+    plan=P.launch_binding({'role':'audit-checker-hard','model':'opus'},engine)
+    assert calls==[('resolve','audit-checker-hard'),('bind',['audit-checker-hard']),('wrap','audit-checker-hard','codex')],calls
+    assert plan['engine']=='codex' and plan['model']=='opus' and plan['readonly']==['ro'] and plan['writable']==['rw']
+
+SCENARIOS=[sc_checker_history_role_admission,sc_early_failed_resources,sc_early_cheap_failure_separation,sc_early_stream_accepted_results,sc_cold_prepare_sparse_hardlinks,sc_worker_memory_cap,sc_early_overlap_normal_tick_activation,sc_early_overlap_real_attached_publication,sc_early_overlap_shared_holds_and_driver_hook]
