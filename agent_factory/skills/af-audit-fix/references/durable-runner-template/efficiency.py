@@ -297,7 +297,7 @@ def gather(K, since):
     engine = [r for r in read_jsonl(K.SH / "engine/events.jsonl") if float(r.get("ts") or 0) >= since]
     queued_scope, orphan = queued_scope_waits(K, st, logs), orphan_gates(K, st)
     import writer_preparation,native_positive
-    return {"settled_lane_holds": __import__("settled_lane").collect(K.A, since, time.time()),"post_native_positive_vetoes": native_positive.collect(K.A),"worker_ooms":managed_worker_ooms(K,time.time()),"writer_preparation_waits": writer_preparation.waits(K.A, since, time.time()), "worker_memory": managed_worker_memory(K,time.time()), "browser_serial": browser_serial(st, since, time.time()), "campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
+    return {"readiness_divergence": __import__("joint_integration").readiness_divergence(K.A, since, time.time()),"settled_lane_holds": __import__("settled_lane").collect(K.A, since, time.time()),"post_native_positive_vetoes": native_positive.collect(K.A),"worker_ooms":managed_worker_ooms(K,time.time()),"writer_preparation_waits": writer_preparation.waits(K.A, since, time.time()), "worker_memory": managed_worker_memory(K,time.time()), "browser_serial": browser_serial(st, since, time.time()), "campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
             "conc": list(K.CONCURRENCY), "state_conc": st.get("concurrency"), "lanes": {"reserved": list(K.RESERVED_LANES), "held": sorted(K.lane_holders(st))}}
 
 
@@ -358,6 +358,9 @@ def analyze(d, window_s, now):
     rep = {"window_h": window_s / 3600.0, "by_item": {}, "by_kind": {}, "flags": [], "notes": []}
     wl = f"{window_s / 3600:g}h"
     flags = rep["flags"]
+    rep['readiness_divergence']=[r for r in d.get('readiness_divergence',[]) if since<=float(r.get('ts') or 0)<=now]
+    for row in rep['readiness_divergence']:
+        flags.append(f"FLAG READINESS_DIVERGENCE [{wl}] area {row['area']} source {row['source_sha'][:12]}: authoritative source-ready proof rejected by another readiness predicate -> fix: authoritative-readiness (one exact machine proof at controller and locked lease transfer; retain failures and refuse dirty/live/drifted/missing obligations)")
     rep['post_native_positive_vetoes']=[r for r in d.get('post_native_positive_vetoes',[]) if since<=float(r.get('ts') or 0)<=now]
     for row in rep['post_native_positive_vetoes']:
         flags.append(f"FLAG POST_NATIVE_POSITIVE_VETO [{wl}] source {row['source_sha'][:12]}: {row['native_positive_cases']} actual native positive cases vetoed after {row['observed_network_events']} observed global network events -> fix: positive-evidence-precedence (retain reports/events/failed gate; normal positive payload assertions stay positive; quiet proof remains mandatory for failed-assertion attribution and case-specific target-latency review)")

@@ -388,3 +388,5 @@ five minutes. Report an unknown full-audit ETA while dependency waits are open.
 Estimates cover the initial audit only.
 
 Source preparation can overlap a frozen final browser gate only through explicit exact-source writer-preparation admission. Preserve the browser lane and publication holds, memory reservations, unverified owned WIP refs and the same charged attempt/aggregate model-time budget. A prepared lease remains unfinished; actual browser verification and normal gates precede publication and strict completion. See `references/durable-runner-template/writer_preparation.py` and incident191.
+
+When explicitly batching fully reviewed source areas, prepare and gate one exact aggregate and transfer every included inactive source lease under all lane/queue locks. Controller and launcher share the same authoritative source proof; retain historical failures and the required global final gate. Joint mode is explicit and does not weaken readiness or publication. See incident197.

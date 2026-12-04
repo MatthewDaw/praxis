@@ -817,6 +817,9 @@ _fixture_isolation = load(HERE, "replay_fixture_isolation_scenarios")
 SCENARIOS += _fixture_isolation.SCENARIOS
 
 
+_joint_integration = load(HERE, 'replay_joint_integration_scenarios')
+SCENARIOS += _joint_integration.SCENARIOS
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bindir", default=str(HERE))
