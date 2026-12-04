@@ -202,7 +202,8 @@ and never deadlock. Each link is code, not a prompt:
   every held failure recorded on an older tip out of the hold as "landed, awaiting the sweep" (attempts kept); the next sweep
   checks it on the merged tip. A pass closes it `fixed-by-merge`; a failure is held on the new tip and released to writers at
   that sweep's end. Without the marker an older held tip (a repair landed mid-sweep) is released as before. Optionally
-  (`resample_carried`) the first sweep after the merge also re-checks one carried pass per unit.
+  a site-specific driver's explicit `resample_carried` opt-in may re-check carried passes; the generic template carries them
+  without automatic resampling while retaining the ordinary affected-neighbor checks.
 - A case that passed before and fails now is a REGRESSION: hands-on on the strong model with its history (never just re-fixed).
 - Fixtures follow the code: the kit fingerprint covers the in-repo fixture kit at the landing tip, so the merge re-provisions
   every stack once; stacks provision from the served tree's in-repo kit when it has one. Every lane's Postgres gets the larger
@@ -330,3 +331,7 @@ above, run final gate/merge/resume and keep required implementation/evidence out
 Gate npm project inference also covers `npm ci` and its clean-install aliases, including leading boolean flags. The inferred
 package directory changes only npm's working directory; the original `--tree` still identifies the gated Git content. Explicit
 npm prefix/global modes keep their requested semantics, and a missing manifest refuses the command before a receipt is charged.
+
+Audit preparation may run during the resumed frozen sweep (`pipeline.json` `stream_sweep_failures: true`), with landing gates
+held until its fix phase. Extra recheck starts and writer admission both account for warming-stack projections; see
+[final-pass-and-close.md](final-pass-and-close.md). Owner pauses, recovery lane reservations and job ownership remain binding.

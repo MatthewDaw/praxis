@@ -923,6 +923,8 @@ class Gate:
         return "infra-parked"
 
     def land_one(self, case: str) -> str:
+        if self.p.final().get("phase") == "sweep":
+            return "sweep-held"   # streamed writers prepare candidates; even explicit land requests preserve the frozen tip
         self.t0.setdefault(case, core.now())
         cand = core.rj(self.p.candidates / f"{case}.json", None)
         if not isinstance(cand, dict):
@@ -1179,7 +1181,7 @@ class Gate:
             t0 = core.now()
             try:
                 while not self.stop and core.now() - t0 < self.cfg["loop_s"]:
-                    if (self.sh / "disk-paused").exists() or (self.p.final().get("phase") == "sweep" and not once):
+                    if (self.sh / "disk-paused").exists() or self.p.final().get("phase") == "sweep":
                         break   # a sweep freezes the tip: no landing until its fix phase
                     case = once if once and handled == 0 else (None if once else self.claim())
                     if not case:

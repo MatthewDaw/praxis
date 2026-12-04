@@ -144,7 +144,7 @@ regression proof, typecheck, package tests, pre-existing red tests, reviewer ver
 `tick` is one bounded pass. Before the final pass, landed cases are held until `batch.min` wait (or the oldest has
 waited `batch.wait_s`), then checked as one batch with one neighbor per touched unit. `start-final` freezes the
 final pass in rounds; each `tick` then sweeps the open cases on a frozen tip over every lane (`extra_lanes` only
-here), with stall skips, passes carried, failures held until the sweep ends and released together, and a regression
+here), with stall skips, passes carried, configurable streaming repair preparation on a frozen tip (or held batches), and a regression
 lease for any failing neighbor. `triage` sends queued, never-landed cases to the next sweep first. A stack that is
 unhealthy before or after a window turns that window's failures into stalls; memory aborts need 60 s of continuous
 low readings.

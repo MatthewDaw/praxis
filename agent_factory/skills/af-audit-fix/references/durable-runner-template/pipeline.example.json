@@ -12,6 +12,7 @@
   "stall_skip_s": 360,
   "window": {"min": 6, "max": 20},
   "neighbors_per_unit": 1,
+  "stream_sweep_failures": true,
   "disk": {"linux_stop_gb": 20, "host_stop_gb": 15},
   "timers": ["repair", "recheck", "guard", "overseer"],
   "tip_health_cmd": ["python3", "bin/boot-check.py", "--ref", "landing"],

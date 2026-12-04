@@ -62,6 +62,7 @@ DEFAULTS = {
     "stall_skip_s": 360,               # a sweep check with no progress this long is skipped for this sweep
     "window": {"min": 6, "max": 20},
     "neighbors_per_unit": 1,
+    "stream_sweep_failures": False,    # opt in: prepare repairs during a frozen sweep; landing remains held
     "speed_targets": {},               # {route regex: seconds}: the owner's per-page content-ready targets ({} = none)
     "verify_timing": {"margin": 0.75, "loads": 3},   # a verify-first timing passes at <= margin * target over >= loads
     # Clean repair (clean_repair.py): consolidation credit for the size limit, the hotspot trigger's thresholds.
@@ -270,6 +271,7 @@ class Pipeline:
         self.heartbeats = self.sh / "handson-heartbeat"
         self.stack_hold = self.sh / "stack-hold.json"
         self.sweep_hold = self.sh / "sweep-hold.json"
+        self.recheck_warmup = self.sh / "recheck-warmup.json"
         self.tracked = self.sh / "tracked-cases.json"
         self.complete_file = self.sh / "run-complete.json"
         self.blockers_file = self.sh / "completion-blockers.json"
@@ -762,14 +764,57 @@ class Pipeline:
             self.stack_hold.replace(self.sh / f"stack-hold.released-{int(t)}.json")
         return {"released": released, "fresh": fresh, "stack_hold_released": hold_release}
 
+    def stream_sweep_failures_on(self) -> bool:
+        fr = self.final()
+        return bool(self.cfg["stream_sweep_failures"] and fr.get("mode") == "rounds"
+                    and fr.get("phase") == "sweep" and not self.paused())
+
+    def warming_recheck_reserve_mb(self, t: float | None = None) -> int | None:
+        """Projected extra-stack memory until readiness/stop, bounded by the recorded warmup window.
+        None means an unreadable census: admission must fail closed rather than assume no reservation.
+        """
+        if not self.recheck_warmup.exists():
+            return 0
+        try:
+            data = json.loads(self.recheck_warmup.read_text())
+            if not isinstance(data, dict):
+                raise ValueError("invalid recheck warmup census")
+            reserve = 0
+            for lane, row in data.items():
+                if (not isinstance(row, dict) or type(row.get("mb")) is not int or row["mb"] < 0
+                        or not isinstance(row.get("started"), (int, float))
+                        or not isinstance(row.get("until"), (int, float)) or row["until"] < row["started"]):
+                    raise ValueError("invalid recheck warmup reservation")
+                if row["started"] <= (now() if t is None else t) < row["until"]:
+                    reserve += row["mb"]
+            return reserve
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def mark_recheck_warmup(self, lane, mb=0, timeout_s=900) -> None:
+        """The runner reserves before launching an extra stack; clear only after health or successful stop."""
+        self.sh.mkdir(parents=True, exist_ok=True)
+        with (self.sh / "recheck-admission.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if self.warming_recheck_reserve_mb() is None:
+                raise ValueError("unknown recheck warmup census")
+            data = rj(self.recheck_warmup, {})
+            if mb:
+                data[str(lane)] = {"started": now(), "until": now() + timeout_s, "mb": int(mb)}
+            else:
+                data.pop(str(lane), None)
+            wj(self.recheck_warmup, data)
+
     # ---- writer count by memory ------------------------------------------------------------------
     def writers_allowed(self, mem_available_mb: int, running: int, sweep_running: bool = False) -> int:
-        """How many NEW writers may start this wake. None during a final-pass sweep or behind a stack hold.
-        Each start reserves per_writer_mb above the floor, so the next wake sees its effect before adding more."""
+        """New writers per wake, reserving warming extra stacks before each writer's projected share.
+        A configured streaming sweep permits preparation; stack/owner/disk pauses still hold it."""
         w = self.cfg["writers"]
-        if sweep_running or self.stack_held() or self.paused() or (self.sh / "repair-paused").exists() or (self.sh / "disk-paused").exists():
+        sweep_running = sweep_running or self.final().get("phase") == "sweep"
+        reserve = self.warming_recheck_reserve_mb()
+        if reserve is None or (sweep_running and not self.stream_sweep_failures_on()) or self.stack_held() or self.paused() or (self.sh / "repair-paused").exists() or (self.sh / "disk-paused").exists():
             return 0
-        room = max(0, (mem_available_mb - w["floor_mb"]) // w["per_writer_mb"])
+        room = max(0, (mem_available_mb - reserve - w["floor_mb"]) // w["per_writer_mb"])
         return int(max(0, min(w["max"] - running, w["starts_per_wake"], room)))
 
     # ---- triage: re-check old failures on the current tip before repairing them -----------------
@@ -921,14 +966,19 @@ class Pipeline:
         return out
 
     def final_failed(self, case: str, note: str, result: dict | None = None) -> str:
-        """A final-pass failure. During a sweep it is HELD (no lease change) until the sweep ends; otherwise it goes
-        straight back to repair. Attempts are never reset; converge/hands-on cases never become failing."""
+        """A sweep failure is held unless configured streaming permits preparation on the frozen tip.
+        Owner pauses always hold it. Attempts remain intact; landing gates stay closed throughout the sweep."""
         fr = self.final()
-        if fr.get("phase") == "sweep":
+        if fr.get("phase") == "sweep" and not self.stream_sweep_failures_on():
             held = rj(self.held_file, {})
             held[case] = {"note": note, "ts": now(), "tip": fr.get("tip"), **({"result": result} if result else {})}
             wj(self.held_file, held)
             return "held"
+        if self.stream_sweep_failures_on():
+            held = rj(self.held_file, {})
+            if case in held:
+                held.pop(case)
+                wj(self.held_file, held)
         return self._requeue_final(case, note, result)
 
     def in_pipeline(self, case: str) -> str | None:

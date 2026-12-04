@@ -14,8 +14,9 @@ touched. pass -> repaired (a no-change or triage case closes as passed); fail ->
 (a no-change claim's failure says THE FAILURE REPRODUCES); max_rechecks failures -> failing. A failing neighbor gets a
 regression lease (pipeline_core: a missing lease is always queued).
 Final pass in rounds: a sweep on a FROZEN tip over every lane (extra_lanes only here), windows of window.min-max
-checks; verdicts go to pipeline_core.record_verdict (passes carried to later builds, failures held until the sweep
-ends, then released together); a sweep re-checks only open cases plus one neighbor per touched unit.
+checks; each healthy completed window publishes to pipeline_core.record_verdict while other windows continue.
+Passes carry to later builds; configured streaming prepares repairs during the sweep while landing stays held.
+Without streaming, failures release together at sweep end. Only open cases and affected neighbors are rechecked.
 Every check: stall skip after stall_skip_s with no progress (rerun next sweep, never counted); a stack that fails its
 health check before or after a window turns that window's failures into stalls (a broken stack is infrastructure,
 never a verdict, row 58); a memory abort needs mem_sustain_s of continuous low readings, never one poll (row 81).
@@ -41,6 +42,8 @@ RECHECK_DEFAULTS = {
     "lanes": [1],                 # recheck stacks used for normal rechecks and every sweep
     "extra_lanes": [],            # repurposed audit lanes: final-pass sweeps only, and only with memory to spare
     "extra_lane_min_mem_mb": 9000,
+    "extra_lane_stack_mb": 3000,   # projected cost until an extra stack is healthy
+    "extra_lane_warmup_s": 900,
     "stack_cmd": [],              # e.g. ["bin/lane-stack.sh"]: + start|health|stop LANE [TIP]; empty = a stack you run
     "origin_cmd": [],             # + LANE: prints the lane's web origin (default http://127.0.0.1)
     "checker_cmd": [],            # runs one window's browser checks (env AUDIT_CHECKS_FILE, AUDIT_VERDICTS_DIR, ...)
@@ -180,6 +183,7 @@ class Runner:
         if not self.stack("start", lane, tip) or not self.stack("health", lane, tip):
             out["stalled"] = {c: f"lane {lane} stack not healthy at {tip[:12]} (infrastructure)" for c in cases}
             return out
+        self.p.mark_recheck_warmup(lane)   # health confirmed: actual memory now includes this stack
         work = Path(tempfile.mkdtemp(prefix=f"window-{lane}-", dir=self.sh))
         verdicts, progress = work / "verdicts", work / "progress"
         verdicts.mkdir()
@@ -237,13 +241,16 @@ class Runner:
                     out["stalled"][c] = f"lane {lane} stack unhealthy after the window (infrastructure, not a failure)"
         return out
 
-    def run_windows(self, tip: str, cases: list[str], lanes: list) -> dict:
+    def run_windows(self, tip: str, cases: list[str], lanes: list, on_window=None) -> dict:
         """Split cases into windows (window.min-max per lane) and run the lanes in parallel."""
         w = self.p.cfg["window"]
         free = [ln for ln in lanes if self.p.lane_reserved(ln) is None]   # a reserved lane is never given a window (row 124)
         if not free:
             return {"verdicts": {}, "stalled": {c: "every recheck lane is reserved by another owner" for c in cases}}
         lanes = free[: max(1, -(-len(cases) // int(w["min"])))]
+        for lane in lanes:
+            if lane in self.cfg["extra_lanes"]:
+                self.p.mark_recheck_warmup(lane, int(self.cfg["extra_lane_stack_mb"]), float(self.cfg["extra_lane_warmup_s"]))
         size = max(int(w["min"]), min(int(w["max"]), -(-len(cases) // len(lanes))))
         merged = {"verdicts": {}, "stalled": {}}
         pending = [cases[i:i + size] for i in range(0, len(cases), size)]
@@ -258,6 +265,8 @@ class Runner:
                 with lock:
                     merged["verdicts"].update(res["verdicts"])
                     merged["stalled"].update(res["stalled"])
+                    if on_window:
+                        on_window(res)   # serialize ledger writes; other lanes may still check the frozen tip
 
         lock = threading.Lock()
         threads = [threading.Thread(target=lane_loop, args=(lane,)) for lane in lanes]
@@ -350,6 +359,22 @@ class Runner:
         self.p.decide(case, "recheck-failed", reasons=[hand["note"][:300]])
         return "requeued"
 
+    def sweep_lanes(self) -> list:
+        """Admit extra stacks against real memory minus all warming-stack projections, even with writers active."""
+        lanes = [n for n in self.cfg["lanes"] if not self.p.lane_reserved(n)]
+        reserve = self.p.warming_recheck_reserve_mb()
+        if reserve is None:
+            return lanes
+        available = self.mem_sample() - reserve
+        for lane in self.cfg["extra_lanes"]:
+            if lane in lanes or self.p.lane_reserved(lane):
+                continue
+            if available < int(self.cfg["extra_lane_min_mem_mb"]):
+                break
+            lanes.append(lane)
+            available -= int(self.cfg["extra_lane_stack_mb"])
+        return lanes
+
     # ---- final pass in rounds ----------------------------------------------------------------------------
     def rounds_tick(self) -> dict:
         fr = self.p.final()
@@ -359,15 +384,14 @@ class Runner:
         if fr.get("phase") != "sweep":
             return {"phase": fr.get("phase"), "why": self.p.fix_wait()}
         left = self.p.sweep_left(fr)
-        lanes = list(self.cfg["lanes"])
-        if self.mem_sample() >= int(self.cfg["extra_lane_min_mem_mb"]):
-            lanes += list(self.cfg["extra_lanes"])
-        res = self.run_windows(fr["tip"], left, lanes)
+        lanes = self.sweep_lanes()
         neighbors = set(fr.get("run_neighbors") or [])
-        for case, (verdict, result) in sorted(res["verdicts"].items()):
-            if verdict == "failed" and case in neighbors:
-                result = {**(result or {}), "regression_of": sorted(touched)}
-            self.p.record_verdict(case, verdict, fr["tip"], result if verdict == "failed" else None)
+        def record_window(result):
+            for case, (verdict, evidence) in sorted(result["verdicts"].items()):
+                if verdict == "failed" and case in neighbors:
+                    evidence = {**(evidence or {}), "regression_of": sorted(touched)}
+                self.p.record_verdict(case, verdict, fr["tip"], evidence if verdict == "failed" else None)
+        res = self.run_windows(fr["tip"], left, lanes, on_window=record_window)
         if res["stalled"]:
             fr = self.p.final()
             for case, why in res["stalled"].items():
@@ -375,7 +399,8 @@ class Runner:
             core.wj(self.p.final_file, fr)
         if self.cfg["stop_stacks_after"]:
             for lane in lanes:
-                self.stack("stop", lane)
+                if self.stack("stop", lane):
+                    self.p.mark_recheck_warmup(lane)
         fr = self.p.rounds_advance(tip, {}, self.original())
         summary = {"round": fr.get("round"), "phase": fr.get("phase"), "checked": len(res["verdicts"]),
                    "stalled": sorted(res["stalled"])}

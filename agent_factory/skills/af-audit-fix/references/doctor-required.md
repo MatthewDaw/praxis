@@ -125,3 +125,10 @@ python3 durable-runner-template/doctor_kit.py install --root ROOT --prefix PREFI
 Verify: `systemctl --user list-timers '*-doctor.timer'`, start the unit once by hand (`systemctl --user start PREFIX-doctor.service`)
 and read the appended `doctor/doctor.log` entry. The replay test `sc_doctor_template` fails when the prompt loses a question, the
 outcome rule or the new-waste wording, when the units stop being 20 min / 95 min / 6 GB, or when a skill stops pointing here.
+
+## Frozen-sweep preparation (row 172)
+
+Do not serialize repair preparation behind the last sweep window when memory permits concurrent work. Enable
+`stream_sweep_failures` for the generic runner; publish only healthy-window verdicts, preserve the frozen landing tip and every
+owner pause, and reserve projected memory for extra stacks before admitting either stacks or writers. The generic template
+already carries passes without an automatic resample marker; affected neighbors still run. See [final-pass-and-close.md](final-pass-and-close.md).

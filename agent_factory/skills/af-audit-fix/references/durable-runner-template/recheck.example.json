@@ -2,6 +2,8 @@
   "lanes": [5, 7],
   "extra_lanes": [2, 3],
   "extra_lane_min_mem_mb": 9000,
+  "extra_lane_stack_mb": 3000,
+  "extra_lane_warmup_s": 900,
   "stack_cmd": ["bin/lane-stack.sh"],
   "origin_cmd": ["bin/lane-stack.sh", "origin"],
   "checker_cmd": ["python3", "bin/check-cases.py"],

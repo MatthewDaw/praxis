@@ -753,6 +753,9 @@ SCENARIOS += _handoff.SCENARIOS
 # Explicit extra worktrees need their own Git administrative writable roots.
 _engine_worktrees = load(HERE, "replay_engine_worktree_scenarios")
 SCENARIOS += _engine_worktrees.SCENARIOS
+# Frozen-tip repair preparation with projected extra-stack memory admission.
+_sweep_concurrency = load(HERE, "replay_sweep_concurrency_scenarios")
+SCENARIOS += _sweep_concurrency.SCENARIOS
 
 
 def main() -> int:
