@@ -322,7 +322,9 @@ class Runner:
             if not req:return False
             updated,event=sweep_boundary.transition(self.p.final(),req,census=census,stamp=core.now())
             directory=self.sh/'publication-slices';directory.mkdir(exist_ok=True)
-            core.wj(directory/(str(time.time_ns())+'.json'),event)
+            artifact=directory/(str(time.time_ns())+'.json');core.wj(artifact,event)
+            import hashlib
+            updated['publication_boundary_proof']={'path':str(artifact),'sha256':hashlib.sha256(artifact.read_bytes()).hexdigest()}
             core.wj(self.p.final_file,updated)
         return True
 

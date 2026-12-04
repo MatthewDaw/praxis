@@ -10,6 +10,13 @@ class Capacity(unittest.TestCase):
     with C.claim(root,6,lanes) as fifth:self.assertFalse(fifth.ok)
     with C.claim(root,7,lanes) as duplicate:self.assertFalse(duplicate.ok)
    with C.claim(root,6,lanes) as spare:self.assertTrue(spare.ok)
+ def test_six_configured_alternatives_still_admit_only_four(self):
+  with tempfile.TemporaryDirectory() as temp:
+   root=Path(temp);lanes=(5,7,2,3,6,1)
+   with contextlib.ExitStack() as held:
+    for lane in (2,6,7,1):self.assertTrue(held.enter_context(C.claim(root,lane,lanes)).ok)
+    for lane in (3,5):
+     with C.claim(root,lane,lanes) as fifth:self.assertFalse(fifth.ok)
  def test_unknown_or_foreign_refuses(self):
   with tempfile.TemporaryDirectory() as temp:
    root=Path(temp);lanes=(5,7,2,3,6)

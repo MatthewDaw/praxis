@@ -836,6 +836,9 @@ SCENARIOS += _sweep_boundary.SCENARIOS
 _reload=load(HERE,'replay_coordinator_reload_scenarios')
 SCENARIOS += _reload.SCENARIOS
 
+_post_publication=load(HERE,'replay_post_publication_scenarios')
+SCENARIOS += _post_publication.SCENARIOS
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bindir", default=str(HERE))

@@ -927,9 +927,16 @@ class Pipeline:
         cases = [c for c in self.universe(fr)
                  if self.case_status(c, fr, st["cases"].get(c, {}), leases.get(c, {}), held) == "open"]
         if not cases:
+            if any(l.get('state') in ACTIVE for l in leases.values()) or any(self.candidates.glob('*.json')):
+                return fr  # scheduling overlap never settles pending repair work
             fr.update(phase="done", done_ts=now())
             wj(self.final_file, fr)
             return fr
+        import post_publication_sweep
+        overlap = post_publication_sweep.ready(self.root, fr) if self.cfg['stream_sweep_failures'] else None
+        if overlap:
+            tip = overlap['sweep_sha']
+            fr['scheduling_overlap'] = overlap
         exclude = set(cases) | set(fr.get("passed") or {})
         neighbors = []
         for unit in sorted(touched_units):
@@ -1129,9 +1136,11 @@ class Pipeline:
         if rj(self.held_file, {}):
             return "held sweep failures not released yet"
         busy = [c for c, l in self.all_leases().items() if l.get("state") in ACTIVE and not l.get("owner_hands_on")]
-        if busy:
+        import post_publication_sweep
+        overlap = post_publication_sweep.ready(self.root, self.final()) if self.cfg['stream_sweep_failures'] else None
+        if busy and not overlap:
             return f"repairs in flight: {', '.join(busy[:6])}"
-        if any(self.candidates.glob("*.json")):
+        if any(self.candidates.glob("*.json")) and not overlap:
             return "candidates at the gate"
         return None
 
