@@ -605,3 +605,6 @@ Unpublished failure preparation (220): an exact registered frozen-source FAIL ma
 
 
 A separately authorized execution continuation may renew the same critical-job hold (incident221) through a distinct immutable `corrected-native-batch-hold-renewal.json` control. Never mutate an acknowledged original claim. The already queued fresh `corrected_env.py` subprocess checks the renewal after the old hold returns and before memory/browser admission; each renewal retains its own source/unit/spec seal, at-most600second lifetime, acknowledgment and terminal/expiry release. Unknown control paths and denied renewals fail before browser admission. The original due date and verdict obligations remain unchanged; an execution continuation is not completion evidence.
+
+
+Browser evidence composition accepts ordinary tracked source modes100644 and100755 only when the mode remains unchanged across sources. Mode changes and symlinks refuse; executable bits never waive unchanged runtime, complete identity census, dependency closure or failed-result provenance.

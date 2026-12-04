@@ -115,8 +115,8 @@ def source_proof(repo, old_sha, new_sha, changed_files, spec_root, selected, typ
               and re.search(r'\.test\.[cm]?[jt]sx?$', p) for p in units),
               'excluded browser inputs must be explicitly reviewed outside-suite unit test files')
     U.require(all((p.startswith(spec_root + '/') and re.search(r'\.[cm]?[jt]sx?$', p) or p in units)
-                  and before.get(p, after.get(p))['mode'] == '100644'
-                  and after.get(p, before.get(p))['mode'] == '100644' for p in changed),
+                  and before.get(p, after.get(p))['mode'] in ('100644', '100755')
+                  and after.get(p, before.get(p))['mode'] == before.get(p, after.get(p))['mode'] for p in changed),
               'only ordinary test/spec helper source changes inside declared spec root allowed')
     # Unit tests are excluded only after the repository-wide unchanged-source
     # import census proves no runtime/harness module literally imports them.
@@ -136,7 +136,8 @@ def source_proof(repo, old_sha, new_sha, changed_files, spec_root, selected, typ
             text = subprocess.check_output(['git', '-C', str(repo), 'show', new_sha + ':' + name]).decode()
             U.require(not any(stem in spec for spec in import_re.findall(text) for stem in stems),
                       'runtime/harness source imports excluded unit test: ' + name)
-    U.require(all(after.get(p, {}).get('mode') == '100644' for p in selected),
+    U.require(all(after.get(p, {}).get('mode') in ('100644', '100755')
+                  and before.get(p, after.get(p))['mode'] == after[p]['mode'] for p in selected),
               'requested spec must be tracked ordinary file')
     result = subprocess.run(['node', '-e', GRAPH, str(Path(typescript).resolve())],
                             input=json.dumps(dict(repo=str(Path(repo).resolve()), tracked=sorted(after),

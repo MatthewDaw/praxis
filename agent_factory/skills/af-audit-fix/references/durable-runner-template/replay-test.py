@@ -913,5 +913,8 @@ SCENARIOS += _corrected_batch_hold.SCENARIOS
 _unpublished_preparation=load(HERE,'replay_unpublished_preparation_scenarios')
 SCENARIOS += _unpublished_preparation.SCENARIOS
 
+_browser_content_modes=load(HERE,'replay_browser_content_modes_scenarios')
+SCENARIOS += _browser_content_modes.SCENARIOS
+
 if __name__ == "__main__":
     raise SystemExit(main())
