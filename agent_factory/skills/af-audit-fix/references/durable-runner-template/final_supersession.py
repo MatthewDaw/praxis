@@ -36,7 +36,10 @@ def inspect(root,data,cfg):
  for turn in state.get('turns',[]):
   U.require(turn.get('outcome')!='running','final owner model still running')
   if turn.get('unit'):
-   model=turn['unit'];model=model if model.endswith('.service') else model+'.service';U.require(F.unit_state(model)=='inactive','final owner model live/unknown')
+   model=turn['unit'];model=model if model.endswith('.service') else model+'.service'
+   if F.unit_state(model)!='inactive':
+    import corrected_prepublication as C
+    U.require(C.initial_native_owner(root,d,turn,model,F.unit_state),'final owner model live/unknown')
  directory=Path(lease['readiness'][settled]).resolve().parent;U.require(directory.is_relative_to(td) and directory==Path(lease['readiness'][pending]).resolve().parent,'foreign native plan')
  plan_path=directory/'plan.json';fresh_path=directory/'fresh-list.json';plan=U.read(plan_path);expected=F.census(U.read(fresh_path));groups=plan['files'];files=[f for g in groups.values() for f in g]
  U.require(all(plan.get(k)==lease.get(k) for k in ('sha','tree','turn_dir','parent_unit','lanes')) and plan.get('expected_cases')==len(expected) and set(groups)=={settled,pending} and len(files)==len(set(files)),'original full selection differs')
@@ -64,6 +67,10 @@ def inspect(root,data,cfg):
  result.update(classify(expected,merged));return result
 
 def selected(root,data,cfg):
+ current=U.read(Path(root)/'shared/final-browser-leases.json')
+ if current.get('sha')!=data.get('sha'):
+  import corrected_prepublication as P
+  return P.retained_predecessor(root,data)
  manifest=U.read(U.checked_artifact(data['browser_supersession']));fresh=inspect(root,data,cfg)
  U.require(all(manifest.get(k)==v for k,v in fresh.items()),'sealed supersession proof changed')
  for proof in manifest['proof']:

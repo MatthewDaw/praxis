@@ -112,6 +112,34 @@ def claim(root,spec_path,state,group):
   ownership(root,spec,p,state=state)
  return spec,p
 
+def warm_barrier(root,spec,p,lane):
+ """Both owned stacks finish Docker warmup before either first native batch."""
+ root=Path(root);td=Path(spec['turn_dir']);F,_=R.modules(root);end=time.monotonic()+900
+ W.immutable(td/('shard-'+lane+'-warmed.json'),dict(sha=spec['sha'],unit=p['units'][lane],lane=lane,source_spec=W.ref(td/'spec.json')))
+ while True:
+  ready=True
+  for n in LANES:
+   path=td/('shard-'+n+'-warmed.json')
+   if not path.exists():ready=False;continue
+   row=R.read(path);R.need(row.get('sha')==spec['sha'] and row.get('unit')==p['units'][n] and row.get('source_spec')==W.ref(td/'spec.json'),'foreign shard warmup receipt')
+   F.stack_ready(root,n,Path(spec['tree']),spec['sha'])
+  for n,dep in spec.get('warmup_dependencies',{}).items():
+   try:F.stack_ready(root,n,Path(dep['tree']),dep['sha'])
+   except (OSError,ValueError,subprocess.SubprocessError):ready=False
+  if ready:break
+  R.need(time.monotonic()<end,'bounded source-bound warmup barrier did not clear');time.sleep(2)
+ # Finite read-only ALL-network census; no service is stopped and no browser is
+ # retried. A cold dependency must finish before a ten-second quiet admission.
+ end=time.monotonic()+180;windows=[]
+ while True:
+  now=time.time();cmd=['docker','events','--since',str(now-10),'--until',str(now),'--filter','type=network','--format','{{json .}}'];r=subprocess.run(cmd,capture_output=True,text=True,timeout=20);R.need(r.returncode==0,'finite network quiet census unavailable')
+  rows=[json.loads(line)for line in r.stdout.splitlines()if line.strip()];windows.append(dict(start=now-10,end=now,command=cmd,events=rows))
+  with (td/('shard-'+lane+'-precase-network.jsonl')).open('a')as log:log.write(json.dumps(windows[-1])+'\n')
+  if not rows:break
+  R.need(time.monotonic()<end,'bounded ten-second network quiet admission did not clear');time.sleep(2)
+ W.immutable(td/('shard-'+lane+'-precase-barrier.json'),dict(sha=spec['sha'],source_spec=W.ref(td/'spec.json'),owned_lanes=list(LANES),dependencies=spec.get('warmup_dependencies',{}),quiet_seconds=10,windows=windows))
+ return True
+
 def shard(root,spec_path,lane):
  root=Path(root).resolve();F,G=R.modules(root);spec,p,a=authority(root,spec_path);R.need(lane in LANES,'unplanned lane')
  td=Path(spec['turn_dir']);tree=Path(spec['tree']);unit=p['units'][lane];group=Path('/proc/self/cgroup').read_text().strip().split(':')[-1]
@@ -138,14 +166,16 @@ def shard(root,spec_path,lane):
   with (td/('shard-'+lane+'-warmup.log')).open('x') as log:subprocess.run(['bash',str(root/'debt-campaign/lane.sh'),'up',lane,str(tree)],env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
   F.stack_ready(root,lane,tree,spec['sha']);ownership(root,spec,p,state=F.unit_state);R.need(C.available_mb()>=spec['floor_mb'],'postwarmup memory floor not met');B.candidate_identity(tree,spec['sha']);F.check_cheap(tree,td)
   W.immutable(td/('shard-'+lane+'-admission.json'),dict(sha=spec['sha'],unit=unit,lane=lane,plan=a['plan'],postwarmup_available_mb=C.available_mb(),memory_max_bytes=int(cap),ts=time.time()))
+  warm_barrier(root,spec,p,lane)
   B.PLAYWRIGHT_BATCH_FILES=4;args=argparse.Namespace(tree=str(tree),sha=spec['sha'],lane=lane,specs=p['files'][lane],out=str(out),item='final-gate',kind='playwright',workspace='',no_cache=False,lookup_only=False)
+  args.refresh_cache_per_batch=True;args.expected_file_ids={f:[identity for identity in expected if file_for(identity)==f] for f in p['files'][lane]}
   if spec.get('readonly_parallel_authority'):
    eligible=R.obj(root,spec['readonly_parallel_authority'])['files'];readonly=[f for f in p['files'][lane] if str(Path(R.configuration(root)['project_dir'])/f) in eligible];serial=[f for f in p['files'][lane]if f not in readonly];args.batch_groups=[g for g in [readonly,serial]if g]
   def native(kind,tree,ws,files,lane):
    options={}
    if spec.get('readonly_parallel_authority'):
     import readonly_parallel as P
-    if P.authorized(root,tree,spec['sha'],[str(Path(R.configuration(root)['project_dir'])/f) for f in files],spec['readonly_parallel_authority']):options=dict(workers=2,readonly_authority=spec['readonly_parallel_authority'],source_sha=spec['sha'])
+    if C.available_mb()>=spec['floor_mb'] and P.authorized(root,tree,spec['sha'],[str(Path(R.configuration(root)['project_dir'])/f) for f in files],spec['readonly_parallel_authority']):options=dict(workers=2,readonly_authority=spec['readonly_parallel_authority'],source_sha=spec['sha'])
    return B.run_playwright(tree,files,lane,lambda line:print(line,flush=True),'final-gate',prepare=False,**options)
   rc,summary=B.resolve_candidate(args,lambda line:print(line,flush=True),native)
   R.need(rc==0 and summary.get('complete') is True,'native shard collection incomplete');meta=R.read(str(out)+'.meta.json');R.need(meta.get('sha')==spec['sha'] and meta.get('fingerprint')==B.fingerprint('playwright',tree),'native shard source/fingerprint differs')
@@ -172,8 +202,16 @@ def collect_reports(root,spec,*,state):
  R.need(all(merged.get(k) in G.PASS for k in required),'required positive not passed')
  return merged,refs
 
+def projected_warmup_memory(spec,available):
+ """Reserve both normal cold-stack budgets above the unchanged host floor."""
+ floor=spec['floor_mb'];R.need(type(floor)is int and floor>=6500,'invalid host floor')
+ required=floor+2200*len(LANES);R.need(available>=required,'two-stack projected host memory floor not met')
+ return dict(available_mb=available,host_floor_mb=floor,cold_stack_reserve_mb=2200,stacks=len(LANES),required_mb=required)
+
 def run(root,spec_path):
- root=Path(root).resolve();F,_=R.modules(root);group=Path('/proc/self/cgroup').read_text().strip().split(':')[-1];spec,p=claim(root,spec_path,F.unit_state,group);td=Path(spec['turn_dir'])
+ root=Path(root).resolve();F,_=R.modules(root);spec,_,_=authority(root,spec_path);end=time.monotonic()+1200
+ while C.available_mb()<spec['floor_mb']+2200*len(LANES):R.need(time.monotonic()<end,'bounded two-stack projected memory wait expired');time.sleep(10)
+ budget=projected_warmup_memory(spec,C.available_mb());group=Path('/proc/self/cgroup').read_text().strip().split(':')[-1];spec,p=claim(root,spec_path,F.unit_state,group);td=Path(spec['turn_dir']);W.immutable(td/'shard-projected-memory.json',dict(source_spec=W.ref(spec_path),**budget))
  unit=p['units']['3'];step=unit.removeprefix(R.configuration(root)['job_prefix']).removesuffix('.service');script=td/'shard-3.sh'
  script.write_text('#!/usr/bin/env bash\nset -euo pipefail\npython3 '+shlex.quote(str(root/'debt-campaign/corrected_shards.py'))+' --root '+shlex.quote(str(root))+' --spec '+shlex.quote(str(spec_path))+' --lane 3\n')
  env=dict(os.environ,DEBT_A=str(root),DEBT_ITEM='final-gate',DEBT_TURN_DIR=str(td));r=subprocess.run(['bash',str(root/'debt-campaign/job.sh'),step,str(script)],env=env,capture_output=True,text=True,timeout=45);W.immutable(td/'shard-3-launch.json',dict(rc=r.returncode,stdout=r.stdout,stderr=r.stderr));R.need(r.returncode==0,'normal child launch failed; no retry')

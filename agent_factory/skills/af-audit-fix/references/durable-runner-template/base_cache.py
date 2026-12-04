@@ -102,6 +102,24 @@ def lookup(sha, kind, fp, workspace, spec, spec_sha):
     return d if d.get("spec_sha") == spec_sha and d.get("fp") == fp and d.get("sha") == sha and d.get("results") else None
 
 
+def verified_completed_entry(sha, kind, fp, workspace, spec, spec_sha, expected_ids):
+    """Read one atomic native cache entry, sealing exact complete per-file identities."""
+    p = entry_path(sha, kind, fp, workspace, spec)
+    try:
+        raw = p.read_bytes(); data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    identity = dict(sha=sha, kind=kind, fp=fp, workspace=workspace, spec=spec, spec_sha=spec_sha)
+    results = data.get("results")
+    statuses = {"passed", "expected", "failed", "timedout", "unexpected", "error", "skipped", "pending", "todo", "disabled"}
+    if (any(data.get(k) != v for k, v in identity.items()) or not isinstance(results, dict)
+            or not expected_ids or set(results) != set(expected_ids)
+            or any(not isinstance(v, str) or v not in statuses for v in results.values())
+            or type(data.get("ts")) not in (int, float)):
+        return None
+    return data, dict(path=str(p), sha256=sha256(raw), **identity, ts=data["ts"], identities=sorted(results), entry_json=raw.decode("utf-8"))
+
+
 def store(sha, kind, fp, workspace, spec, spec_sha, results):
     p = entry_path(sha, kind, fp, workspace, spec)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -281,9 +299,18 @@ def resolve(a, log, runner=None):
         return 1, summary
     fp = fingerprint(a.kind, tree, ws)
     hits, misses, merged = [], [], {}
+    refresh = bool(getattr(a, "refresh_cache_per_batch", False)) and not a.no_cache
+    expected_file_ids = getattr(a, "expected_file_ids", {})
+    provenance = {}
+    if refresh and (a.kind != "playwright" or set(expected_file_ids) != set(files)):
+        raise ValueError("cache refresh requires exact frozen browser identities for every file")
     spec_sha = {f: file_hash(base_dir / f) for f in files}
     for f in files:
         e = None if (a.no_cache or spec_sha[f] == "absent") else lookup(sha, a.kind, fp, ws, f, spec_sha[f])
+        if refresh:
+            verified = verified_completed_entry(sha, a.kind, fp, ws, f, spec_sha[f], expected_file_ids[f])
+            e = verified[0] if verified else None
+            if verified: provenance[f] = verified[1]
         if e is not None:
             hits.append(f); merged.update(e["results"])
         else:
@@ -309,6 +336,29 @@ def resolve(a, log, runner=None):
             summary.update(complete=False, batches=len(batches), completed_batches=0, ran_missing=0)
             write_receipt(a.out, merged, summary)  # replace stale success BEFORE expensive work
         for batch_index, batch in enumerate(batches if present else []):
+            if refresh:
+                candidate_identity(tree, sha)
+                if fingerprint(a.kind, tree, ws) != fp:
+                    raise ValueError("cache refresh fixture fingerprint changed")
+                pending = []
+                for f in batch:
+                    if file_hash(base_dir / f) != spec_sha[f]:
+                        raise ValueError("cache refresh spec content changed")
+                    verified = verified_completed_entry(sha, a.kind, fp, ws, f, spec_sha[f], expected_file_ids[f])
+                    if verified:
+                        entry, proof = verified; merged.update(entry["results"])
+                        hits.append(f); misses.remove(f); provenance[f] = proof
+                    else:
+                        pending.append(f)
+                batch = pending
+                summary.update(hits=len(hits), misses=len(misses), missing_files=list(misses),
+                    source="cache" if not misses else ("mixed" if hits else "live"),
+                    cache_provenance=provenance)
+                if not batch:
+                    summary["completed_batches"] += 1
+                    write_receipt(a.out, merged, summary)
+                    log(f"base-cache: batch {batch_index + 1}/{len(batches)} reused exact completed entries")
+                    continue
             try:
                 ran = runner(a.kind, tree, ws, batch, a.lane) if runner else (
                     run_playwright(tree, batch, a.lane, log, a.item, prepare=batch_index == 0) if a.kind == "playwright" else run_vitest(tree, ws, batch, log))
@@ -338,6 +388,11 @@ def resolve(a, log, runner=None):
             log(f"base-cache: checkpoint batch {batch_index + 1}/{len(batches)} ({len(merged)} test results); remaining files are not gated")
     by_merged = group_by_file(merged)
     unreported = [f for f in files if not any(k == f or k.endswith("/" + f) or f.endswith("/" + k) for k in by_merged)]
+    if refresh:
+        summary["cache_provenance"] = provenance
+        if set(merged) != {identity for ids in expected_file_ids.values() for identity in ids}:
+            runner_failed = True
+            summary["runner_error"] = "completed census differs from exact frozen identities"
     summary["unreported_files"] = unreported
     summary["complete"] = not runner_failed and not unreported and (ran is not None or not misses)
     log(f"base-cache: {a.item or '-'} sha={sha[:12]} {a.kind} fp={fp[:8]}: hit {len(hits)} miss {len(misses)} of {len(files)} spec file(s)"

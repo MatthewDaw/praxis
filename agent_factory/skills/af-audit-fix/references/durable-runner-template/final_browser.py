@@ -5,6 +5,7 @@ from pathlib import Path
 A=Path(os.environ.get('DEBT_A') or os.environ.get('AUDIT_RUNNER_ROOT') or '.')
 C=Path(os.environ.get('DEBT_CAMPAIGN_DIR') or A/'debt-campaign')
 ALLOWED=tuple(os.environ.get('FINAL_BROWSER_LANES', '3,4,5,7').split(','))
+RUN_LANES=tuple(os.environ.get('FINAL_BROWSER_EXECUTION_LANES', ','.join(n for n in ALLOWED if n!='3')).split(','))
 JOB_PREFIX=os.environ.get('FINAL_BROWSER_JOB_PREFIX', 'debt-job-final-gate-')
 HOST_MANAGER=os.environ.get('AUDIT_HOST_MANAGER', '')
 PROJ=os.environ.get('BASE_CACHE_PROJECT_SUBDIR', '')
@@ -235,16 +236,16 @@ def run(a):
     run_dir.mkdir()
     # Fresh browser-free collection verifies saved list against the exact current source.
     fresh=run_dir/'fresh-list.json'
-    cmd='eval "$(bash '+shlex.quote(str(C/'lane.sh'))+' env '+shlex.quote(ALLOWED[0])+')"\ncd '+shlex.quote(str(tree/PROJ))+'\nnode_modules/.bin/playwright test --config '+shlex.quote(PW+'/playwright.config.ts')+' --list --reporter=json '+shlex.join(files)
+    cmd='eval "$(bash '+shlex.quote(str(C/'lane.sh'))+' env '+shlex.quote(RUN_LANES[0])+')"\ncd '+shlex.quote(str(tree/PROJ))+'\nnode_modules/.bin/playwright test --config '+shlex.quote(PW+'/playwright.config.ts')+' --list --reporter=json '+shlex.join(files)
     with fresh.open('w') as out, (run_dir/'fresh-list.stderr').open('w') as err:
         r=subprocess.run(['bash','-c',cmd],stdout=out,stderr=err,timeout=120)
     if r.returncode or census(json.loads(fresh.read_text()),tree/PROJ)!=expected: raise ValueError('fresh list differs or failed')
     mem=available_memory_mb()
     if mem<6500: raise ValueError('insufficient memory for an independent final stack')
-    count=min(2 if overlap else len(ALLOWED),1+(mem-6500)//2200)
+    count=min(2 if overlap else len(RUN_LANES),1+(mem-6500)//2200)
     if overlap and count!=2: raise ValueError('early overlap requires two admitted independent browser lanes')
-    if overlap and early_audit.read(A/'shared/early-audit-overlap.json')['browser_lanes']!=list(ALLOWED[:2]): raise ValueError('configured early/browser lanes differ')
-    lanes=list(ALLOWED[:count]); assigned,weights=shards(expected,files,lanes)
+    if overlap and early_audit.read(A/'shared/early-audit-overlap.json')['browser_lanes']!=list(RUN_LANES[:2]): raise ValueError('configured early/browser lanes differ')
+    lanes=list(RUN_LANES[:count]); assigned,weights=shards(expected,files,lanes)
     reservation=json.loads((A/'shared/lane-reservations.json').read_text())['lanes']
     if not set(lanes)<=set(reservation): raise ValueError('selected lanes not campaign reserved')
     configs=independent_endpoints(json.loads(Path(os.environ.get('FINAL_BROWSER_LANE_CONFIG',str(A/'config/final-browser.json'))).read_text()),lanes)

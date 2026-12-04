@@ -64,7 +64,7 @@ class FrozenAdmission(unittest.TestCase):
    return subprocess.CompletedProcess(cmd,0,stdout='',stderr='')
   def native(args,log,runner):
    runner('playwright',Path(args.tree),'',args.specs,args.lane);report={k:v for k,v in self.ids.items()};report[next(iter(report))]='skipped' if mode=='positive-skip' else 'failed' if mode=='failed' else 'passed';Path(args.out).write_text(json.dumps(report));Path(str(args.out)+'.meta.json').write_text(json.dumps(dict(sha=self.sha,fingerprint='fp',complete=mode!='incomplete')));return 0,dict(complete=mode!='incomplete')
-  with patch.object(S,'authority',return_value=(self.spec,plan,{'plan':{'path':'plan','sha256':'seal'}})),patch.object(S,'ownership'),patch.object(S.R,'modules',return_value=(fake,G)),patch.object(S,'Path',side_effect=path),patch.object(S.C,'available_mb',return_value=9000),patch.object(S.subprocess,'run',side_effect=process),patch.object(S.subprocess,'check_output',return_value=str(S.C.CAP)),patch.object(B,'candidate_identity'),patch.object(B,'fingerprint',return_value='fp'),patch.object(B,'resolve_candidate',side_effect=native),patch.object(B,'run_playwright',return_value={}) as browser:
+  with patch.object(S,'authority',return_value=(self.spec,plan,{'plan':{'path':'plan','sha256':'seal'}})),patch.object(S,'ownership'),patch.object(S,'warm_barrier',return_value=True),patch.object(S.R,'modules',return_value=(fake,G)),patch.object(S,'Path',side_effect=path),patch.object(S.C,'available_mb',return_value=9000),patch.object(S.subprocess,'run',side_effect=process),patch.object(S.subprocess,'check_output',return_value=str(S.C.CAP)),patch.object(B,'candidate_identity'),patch.object(B,'fingerprint',return_value='fp'),patch.object(B,'resolve_candidate',side_effect=native),patch.object(B,'run_playwright',return_value={}) as browser:
    rc=S.shard(self.r,td/'spec.json','3');self.assertEqual(browser.call_args.args[2],'3');self.assertFalse(browser.call_args.kwargs['prepare']);return rc
  def test_native_shard_uses_normal_runner_exact3_and_restores_stack(self):self.assertEqual(self.native_shard(),0);self.assertEqual(json.loads((self.r/'td/shard-3-cleanup.json').read_text())['rc'],0)
  def test_native_shard_positive_skip_preserves_failure(self):self.assertRaises(ValueError,self.native_shard,'positive-skip');self.assertTrue((self.r/'td/shard-3-results.json').exists());self.assertTrue((self.r/'td/shard-3-cleanup.json').exists())
@@ -111,5 +111,17 @@ class FrozenAdmission(unittest.TestCase):
  def test_grouped_batches_legacy_order_preserved(self):
   import base_cache as B
   self.assertEqual(B.candidate_batches(['a','b','c'],['a','c'],1),[['a'],['c']])
+ def test_two_cold_stack_reserves_keep6500host_floor(self):self.assertEqual(S.projected_warmup_memory(self.spec,10900)['required_mb'],10900)
+ def test_two_stack_projected_low_memory_refuses(self):self.assertRaises(ValueError,S.projected_warmup_memory,self.spec,10899)
+ def test_projected_memory_cannot_lower_host_floor(self):self.assertRaises(ValueError,S.projected_warmup_memory,dict(self.spec,floor_mb=6499),10900)
+ def barrier(self,mode='ready'):
+  import subprocess
+  td=self.r/'td';td.mkdir();self.save('td/spec.json',self.spec);p=dict(units={'5':self.unit,'3':'sample-job-final-child.service'})
+  if mode!='missing':self.save('td/shard-5-warmed.json',dict(sha=self.sha,unit=self.unit,lane='5',source_spec=W.ref(td/'spec.json')))
+  fake=types.SimpleNamespace(stack_ready=lambda *args:True);clocks=[0,1000]if mode=='missing'else[0,0,200]
+  with patch.object(S.R,'modules',return_value=(fake,None)),patch.object(S.subprocess,'run',return_value=subprocess.CompletedProcess([],0,stdout=json.dumps({'Action':'connect'})if mode=='network'else'',stderr='')),patch.object(S.time,'monotonic',side_effect=clocks):return S.warm_barrier(self.r,self.spec,p,'3')
+ def test_both_source_stacks_and_all_network_quiet_admit_browser(self):self.assertTrue(self.barrier());self.assertTrue((self.r/'td/shard-3-precase-barrier.json').exists())
+ def test_missing_peer_stack_never_admits_browser(self):self.assertRaises(ValueError,self.barrier,'missing');self.assertFalse((self.r/'td/shard-3-precase-barrier.json').exists())
+ def test_network_connect_during_bounded_quiet_never_admits_browser(self):self.assertRaises(ValueError,self.barrier,'network');self.assertFalse((self.r/'td/shard-3-precase-barrier.json').exists());self.assertTrue((self.r/'td/shard-3-precase-network.jsonl').exists())
 
 if __name__=='__main__':unittest.main()

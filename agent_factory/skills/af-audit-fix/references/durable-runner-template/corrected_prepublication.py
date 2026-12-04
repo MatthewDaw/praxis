@@ -22,6 +22,7 @@ def validate(root,spec,*,state):
  R.need(d.get('schema')==1 and d.get('approved') is True and d.get('approved_by')=='coordinator' and d.get('sha')==spec['sha'],'explicit frozen source approval required')
  R.need(d.get('lane3_dedicated_to_corrected_full') is True and d.get('no_future_lane3_jobs') is True and d.get('integrator_browser_lane')=='2','exclusive lane3 delegation required')
  R.need(spec.get('prepublication') is True and spec.get('owner_authorized') is True and spec.get('lane')=='5' and spec.get('batch_files')==4 and spec.get('memory_max_bytes')==C.CAP and spec.get('floor_mb',0)>=6500,'bounded prepublication contract differs')
+ R.need(spec.get('warmup_dependencies',{})==d.get('warmup_dependencies',{}),'signed warmup dependency differs')
  R.need(Path(spec['tree']).resolve()!=Path(manifest['worktree']).resolve(),'full source must be isolated from integrator edits')
  R.need(R.artifact(root,spec['source_approval'])[0]==run/'corrected-prepublication-source.json','approval from another integration run')
  prep=R.obj(root,spec['preparation']);R.need(prep.get('approved') is True and prep.get('approved_by')=='coordinator' and prep.get('old_sha')!=spec['sha'],'original failed source preparation absent')
@@ -69,6 +70,33 @@ def successor(root,lane,entry):
  registry=R.read(root/'shared/final-browser-leases.json');R.need(registry.get('sha')==spec['sha'] and registry.get('turn_dir')==spec['turn_dir'] and registry.get('tree')==spec['tree'] and registry.get('parent_unit')==spec['unit'] and registry.get('lanes')==plan['units'],'full successor registry differs')
  return dict(owner='debt-campaign',item='final-gate',recovery_unit=s['unit'],source_sha=s['sha'],corrected_full_successor=s)
 
+def initial_native_owner(root,data,turn,unit,state):
+ """An exact registered successor job is distinct from an old owner model."""
+ try:
+  _,spec=C.authority(root);prep=R.obj(root,spec['preparation'])
+  R.need(spec.get('prepublication') is True and unit==spec['unit'] and Path(turn['dir']).resolve()==Path(spec['turn_dir']).resolve() and turn.get('mode')=='verify' and turn.get('outcome')=='waiting','not the registered new native parent')
+  R.need(prep['old_sha']==data['sha'] and prep['old_final']['partial_supersession']==data['browser_supersession'],'new native parent names another predecessor')
+  ownership(root,spec,state=state,require_lease=False,require_active=True);return True
+ except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):return False
+
+def retained_predecessor(root,data):
+ """Revalidate immutable old native evidence beneath its actual new owner.
+
+The old stack was retired before the sealed transfer. Its new owned stack may
+now be live; this never changes the predecessor's incomplete or failed verdict.
+"""
+ root=Path(root).resolve();approval,spec=C.authority(root);R.need(spec.get('prepublication') is True,'only explicit prepublication successor may retain predecessor')
+ prep=R.obj(root,spec['preparation']);old=prep['old_final'];R.need(prep['old_sha']==data['sha'] and old['partial_supersession']==data['browser_supersession'],'successor names another failed predecessor')
+ F,_=R.modules(root);R.need(C.authorization(root,spec['sha'],spec['tree'],spec['turn_dir'],state=F.unit_state),'actual corrected native successor authority absent')
+ transfer=Path(spec['turn_dir'])/'corrected-source-transfer';prepared=R.read(transfer/'prepared.json');claimed=R.read(transfer/'claimed.json')
+ R.need(prepared.get('spec')==approval['spec'] and prepared.get('partial_supersession')==old['partial_supersession'],'sealed predecessor transfer differs')
+ R.need(all(claimed.get(k)==v for k,v in dict(spec=approval['spec'],sha=spec['sha'],unit=spec['unit'],lane='5',predecessor_sha=prep['old_sha'],old_partial_complete=False).items()),'completed exact predecessor ownership transfer absent')
+ registry=R.obj(root,prepared['old_registry']);R.obj(root,prepared['old_reservations']);R.need(all(registry.get(k)==data.get(k)for k in ['sha','tree','turn_dir','parent_unit']),'retained original registry differs')
+ manifest=R.obj(root,old['partial_supersession']);plan=R.obj(root,manifest['original_plan']);R.need(registry.get('lanes')==plan.get('lanes') and registry.get('owner')=='final-gate','retained original native lane plan differs')
+ R.census(root,old,prep['old_sha'],F.unit_state,allow_failed=True,live_lineage=False)
+ R.need(manifest.get('complete') is False and manifest.get('required_final_pending') is True,'retained predecessor can never be complete')
+ return manifest
+
 def prepare(root,run,*,state):
  import corrected_handoff as H,corrected_shards as S,gate_order as G
  root=Path(root).resolve();run=Path(run).resolve();desc=run/'corrected-prepublication-source.json';d=R.read(desc);sha=d['sha'];td=root/'debt-campaign/turns/final-gate'/('corrected-'+sha[:12]);ap=root/'shared/corrected-final-authority.json'
@@ -94,6 +122,7 @@ def prepare(root,run,*,state):
  spec=dict(schema=1,owner_authorized=True,prepublication=True,integration_run=str(run),source_approval=W.ref(desc),preparation=W.ref(root/'shared/failed-final-preparation.json'),cheap_gates=W.ref(td/'cheap-gates.json'),lane='5',batch_files=4,memory_max_bytes=C.CAP,floor_mb=6500,unit=unit,sha=sha,tree=str(tree),turn_dir=str(td),queue_id=R.configuration(root)['queue_prefix']+sha,out=str(td/'native-results.json'),list=W.ref(td/'list.json'),specs=W.ref(td/'specs.txt'))
  if d.get('readonly_parallel_authority'):
   R.artifact(root,d['readonly_parallel_authority']);spec['readonly_parallel_authority']=d['readonly_parallel_authority']
+ if d.get('warmup_dependencies'):spec['warmup_dependencies']=d['warmup_dependencies']
  validate(root,spec,state=state);lane3_available(root,spec,state);W.immutable(td/'spec.json',spec)
  seconds=R.obj(root,d['measured_seconds']) if d.get('measured_seconds') else {};files=(td/'specs.txt').read_text().splitlines();seconds={k:v for k,v in seconds.items()if k in files};plan=S.prepare_plan(root,td/'spec.json',seconds);W.immutable(td/'shard-plan.json',plan)
  branch='debt/corrected-final-'+sha[:12]

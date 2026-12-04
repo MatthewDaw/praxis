@@ -208,13 +208,14 @@ def sc_final_browser_supervised_orchestration(e):
             args = argparse.Namespace(tree=str(fp.repo), sha=sha, list=str(td/"browser-list.json"), specs_file=str(td/"specs.txt"),
                                       out=str(td/(value+".json")), step="parallel"+str(i), parent_step="parent")
             if value == "overlap":
-                e.core.wj(fp.root/"shared/early-audit-overlap.json", {"browser_lanes": list(k.ALLOWED[:2]), "parent_unit": parent})
+                e.core.wj(fp.root/"shared/early-audit-overlap.json", {"browser_lanes": list(k.RUN_LANES[:2]), "parent_unit": parent})
             else:
                 (fp.root/"shared/early-audit-overlap.json").unlink(missing_ok=True)
             if value in ("good", "overlap"):
                 check(k.run(args) == 0, "complete supervised union failed")
                 check(set(json.loads(Path(args.out).read_text())) == set(expected), "success omitted selected identities")
-                check([x[1] for x in events if x[0] == "job"] == list(k.ALLOWED[:2] if value == "overlap" else k.ALLOWED), "early overlap did not lock exactly two browser lanes or normal shards omitted")
+                check([x[1] for x in events if x[0] == "job"] == list(k.RUN_LANES[:2] if value == "overlap" else k.RUN_LANES), "early overlap did not lock exactly two browser lanes or normal shards omitted")
+                check([x[1] for x in events if x[0] == "up"] == list(k.RUN_LANES[:2] if value == "overlap" else k.RUN_LANES), "each selected lane must be prepared exactly once")
                 check(all(x[2] == str(fp.repo) for x in events if x[0] == "up"), "lanes provisioned another source")
             else:
                 refused(lambda: k.run(args), "failed, foreign or partial child receipt passed")
