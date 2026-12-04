@@ -356,3 +356,54 @@ For file ingestion, `normalize_wait_checkpoint(path, ...)` retains the original 
 `wait_for_jobs`. The caller holds its normal driver serialization; concurrent checkpoint changes refuse install. The returned
 `state` is a stable observation snapshot; save it and feed it back as `previous_state`. Wake the normal serialized driver only
 when `wake_driver` is true. A separate heartbeat may advance without a state-change wake; no project-specific daemon is needed.
+
+
+## Final-area union batches
+
+When several remaining families share a cold compiler, provisioned fixture stack or browser suite, prepare one isolated
+aggregate and run the union of their required gates once on its frozen source. Record the exact participating family IDs,
+base and candidate SHAs, required spec files and authored assertion identities before starting. Each family must have positive
+characterization of its own new assertions on the current base before its production change; a paired red result or an inherited
+known-red receipt cannot provide that proof. Make the actual shared production implementation, migrate the callers and remove
+the old copies, with scoped anti-copy guards where applicable. Tests and notes alone do not complete consolidation.
+
+Union execution must cover every family's critical role, visibility, transport and boundary cases, with a manifest mapping each
+family to its required identities and final receipts. Shared setup does not permit dropping a required file or treating another
+family's pass as evidence. Retain original failed attempts, exhausted correction budgets, source receipts and reasons separately
+from newly authorized preparation and aggregate proof. A renewed batch never resets history. Resolve file overlaps explicitly
+in the aggregate, run affected existing and new guard contracts before freezing, and keep focused preparation separate from
+formal ordered gates. Reuse completed exact-source receipts; do not start a second full suite while the first remains valid.
+
+
+## Disjoint full-browser census (row 174)
+
+A large final browser suite configured with one worker should use independent provisioned lanes when memory and explicit lane
+authorization permit. `final_browser.py run --tree TREE --sha FULL_SHA --list browser-list.json --specs-file specs.txt --out
+candidate-browser.json --step final-browser --parent-step coordinator` runs inside the registered final-gate coordinator job,
+after real passing typecheck, unit and static tier receipts on the same source. The audit remains deliberately paused. Supply
+`DEBT_A` (or `AUDIT_RUNNER_ROOT`), optional `DEBT_CAMPAIGN_DIR`, `BASE_CACHE_PROJECT_SUBDIR`, `BASE_CACHE_PW_DIR`,
+`FINAL_BROWSER_SPEC_ROOT`, `FINAL_BROWSER_LANE_CONFIG`, `FINAL_BROWSER_LANES` (default `4,5,7`), `FINAL_BROWSER_JOB_PREFIX` (default
+`debt-job-final-gate-`) and optional `AUDIT_HOST_MANAGER` for the systemd host fallback. The surrounding driver provides its
+usual `lane.sh up/env/down` and `job.sh` adapters; neither an application path nor a host account is embedded in the helper. Copy `final-browser.example.json` to
+`config/final-browser.json` (or set `FINAL_BROWSER_LANE_CONFIG`) with each lane's non-secret API, web and database identity;
+shared or missing identities refuse shard admission. These identities must describe the actual provisioned adapter endpoints.
+
+Collect the saved JSON list and file selection with the actual Playwright config. The coordinator re-collects that exact selection
+on the clean committed source before provision, balances whole spec files by listed case count, admits at most the memory-safe
+lane count, provisions each independent fixture stack once, and submits normal supervised jobs. It records immutable plans,
+original lease bytes and per-file checkpoints. `base_cache.resolve_candidate` checks the committed SHA before and after every
+batch and cache-only return; retries retain completed exact-source files. Absolute reporter files normalize only against the
+explicit project root; project-relative and configured spec-root-relative files match exact paths, never guessed suffixes.
+
+Merge `campaign_core.final_browser_lane_holders(root, state, exact_unit_state)` into the driver map used by both admission and
+idle reaping. Pass `final_browser.protected(...)` values as `final_browser_protected` / `final_browser_errors` into `resume_checks`; resume refuses while either remains. Permit an extra reserved lane
+in the lane adapter only when `final_browser.py authorize --lane N` succeeds for `DEBT_ITEM=final-gate`. A registered active
+coordinator owns children pending launch; unknown or malformed ownership keeps lanes protected, and only an authoritative
+all-inactive census releases them. Lease admission uses its own lock and atomic registry replacement; no model is launched.
+
+A final receipt requires each child job's exact unit and `EXIT=0`, complete metadata for the frozen SHA and current fixture
+fingerprint, disjoint test identities and the entire listed union. Missing, extra, skipped-positive, unknown-status and runner-error
+results refuse the receipt. Complete coverage retains test failures as failures: run the normal base/candidate comparison and
+required positive-assertion checks before declaring a gate passed. `efficiency.browser_serial` measures the actual collected case
+and file counts, configured worker count and recorded non-inherited browser seconds; `FLAG BROWSER_SERIAL` recommends
+`disjoint-final-lanes` for a large one-worker final census without a parallel plan. It does not invent time savings.

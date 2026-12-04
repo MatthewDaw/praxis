@@ -542,6 +542,18 @@ def recovery_lane_handoff(reservations: dict, leases: dict, live_units, *, censu
             "owned_units": sorted(owned), "orphan_units": sorted(live - owned)}
 
 
+def final_browser_lane_holders(root, state, exact_unit_state):
+    """Merge these holders into BOTH driver admission and idle reaping.
+
+    The registered frozen final-gate parent owns pending/active shard lanes;
+    malformed or unknown ownership protects lanes and exposes diagnostics.
+    Only an authoritative all-inactive census releases them.
+    """
+    import final_browser
+    owned = final_browser.protected(root, state, exact_unit_state)
+    return {lane: ["final-browser"] for lane in owned["protected"]}
+
+
 def _resume_reservations_settled(f: dict) -> bool:
     reserved = f.get("reserved_lanes")
     if not reserved:
@@ -584,6 +596,7 @@ def resume_checks(f: dict) -> list:
     recheck_running."""
     return [("pause lifted", not f.get("pause_present")),
             ("lane reservations released or verified recovery-owned", _resume_reservations_settled(f)),
+            ("final browser lanes settled", not f.get("final_browser_protected") and not f.get("final_browser_errors")),
             ("repair timer enabled and active", bool(f.get("repair_timer_enabled") and f.get("repair_timer_active"))),
             ("AI watcher timer enabled", bool(f.get("watcher_enabled"))),
             ("held failures wait for a sweep on the new tip", all(t == f.get("landing_tip") for t in f.get("held_tips") or [])),
@@ -720,7 +733,7 @@ AREA_SOFT_CAP_S, AREA_HARD_CAP_S = 2700, 4200   # area / follow-up turns: land w
 GATE_TIER_RANK = {"typecheck": 1, "unit": 2, "debt": 3, "lint": 3, "browser": 4}   # cheapest first (gate_order.py enforces it per tree content)
 TIERS = ("static-only", "move-only", "browser")   # risk tiers a chunk can be landed under; only 'browser' runs the browser comparison
 EFFICIENCY_FLAG_RULES = ("NONLANDING", "SLOW_LANDING", "LONG_TURN", "UNUSED_CAPACITY", "GATE_ORDER", "REPEATED_REVERT", "BASE_CACHE", "OVERLAP", "NO_LANDING",
-                         "GATE_SETUP", "GATE_CWD", "REPLAY_SELECTION", "QUEUED_SCOPE", "ORPHAN_GATE")   # the last five are row 139
+                         "GATE_SETUP", "GATE_CWD", "REPLAY_SELECTION", "QUEUED_SCOPE", "ORPHAN_GATE", "DEADLOCK", "BROWSER_SERIAL")   # the last five are row 139
 
 
 def turn_cap_action(age_s: float, soft: int = AREA_SOFT_CAP_S, hard: int = AREA_HARD_CAP_S, grace: int = 120) -> str:

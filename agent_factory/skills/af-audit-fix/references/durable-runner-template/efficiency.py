@@ -31,6 +31,7 @@ FLAG rules (add a rule here whenever the owner or coordinator finds an obvious s
   REPLAY_SELECTION  a paired replay omitted required differing test identities               -> selection-preflight
   QUEUED_SCOPE      an overlap wait comes only from future follow-up anchors                 -> active-scope
   ORPHAN_GATE       a capped model released an item while its host gates still run            -> retain-job-ownership
+  BROWSER_SERIAL    collected large final suite uses one worker without disjoint shards     -> disjoint-final-lanes
   DEADLOCK          fresh idle planner blocked by parked unresolved dependencies              -> durable-audit-handoff
 Each FLAG line: `FLAG <RULE> [<window>] <subject>: <numbers> -> fix: <category>`."""
 import collections, json, os, re, statistics, sys, time
@@ -274,11 +275,35 @@ def gather(K, since):
     capacity = [r for r in read_jsonl(K.C / "capacity.jsonl") if float(r.get("ts") or 0) >= since]
     engine = [r for r in read_jsonl(K.SH / "engine/events.jsonl") if float(r.get("ts") or 0) >= since]
     queued_scope, orphan = queued_scope_waits(K, st, logs), orphan_gates(K, st)
-    return {"campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
+    return {"browser_serial": browser_serial(st, since, time.time()), "campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
             "conc": list(K.CONCURRENCY), "state_conc": st.get("concurrency"), "lanes": {"reserved": list(K.RESERVED_LANES), "held": sorted(K.lane_holders(st))}}
 
 
 # ---- analyze ------------------------------------------------------------------------------------------------------------------
+def browser_serial(st, since, stamp):
+    """A real collected final census with one worker and no disjoint owned driver.
+    Reports numbers from collection and existing runner receipts, not guessed savings.
+    """
+    it=st.get('items',{}).get('final-gate',{}); found=[]
+    for turn in reversed(it.get('turns',[])):
+        td=Path(turn.get('dir','')); p=td/'browser-list.json'
+        if not p.is_file(): continue
+        try:
+            if p.stat().st_mtime < since: continue
+            data=json.loads(p.read_text())
+            import final_browser
+            ids=final_browser.census(data, data.get('config',{}).get('rootDir'))
+            workers=int(data.get('config',{}).get('workers',0))
+            plans=[json.loads(q.read_text()) for q in td.glob('*/plan.json')]
+            if any(len(plan.get('lanes',{}))>1 for plan in plans): return []
+            if workers!=1 or len(ids)<500: return []
+            receipts=read_jsonl(td/'gate-timings.jsonl')
+            seconds=sum(float(r.get('seconds') or 0) for r in receipts if r.get('tier')=='browser' and not r.get('inherited_from'))
+            return [dict(item='final-gate',ts=stamp,cases=len(ids),positive=sum(v=='passed' for v in ids.values()),files=len({t.split('::')[0] for t in ids}),workers=workers,observed_browser_seconds=round(seconds,1),list=str(p))]
+        except (OSError,ValueError,TypeError,KeyError): continue
+    return found
+
+
 def campaign_deadlock(st, stamp, freshness=900):
     """A fresh empty planner plus unfinished dependency ownership is deadlock."""
     cap = st.get("concurrency") or {}
@@ -311,6 +336,9 @@ def analyze(d, window_s, now):
     rep = {"window_h": window_s / 3600.0, "by_item": {}, "by_kind": {}, "flags": [], "notes": []}
     wl = f"{window_s / 3600:g}h"
     flags = rep["flags"]
+    rep["browser_serial"] = d.get("browser_serial", [])
+    for row in rep["browser_serial"]:
+        flags.append(f"FLAG BROWSER_SERIAL [{wl}] final-gate: {row['cases']} collected cases/{row['positive']} positive in {row['files']} files, {row['workers']} worker, {row['observed_browser_seconds']}s recorded browser work -> fix: disjoint-final-lanes (same frozen source, independent fixtures, exact union; cheap tiers first)")
     rep["campaign_deadlocks"] = d.get("campaign_deadlocks", [])
     for row in rep["campaign_deadlocks"]:
         flags.append(f"FLAG DEADLOCK [{wl}] item {row['item']}: empty fresh planner while parked unresolved dependencies {', '.join(row['blockers'])} hold required phases -> fix: durable-audit-handoff (export retained families as required audit consolidation; preserve source, receipts and strict completion)")

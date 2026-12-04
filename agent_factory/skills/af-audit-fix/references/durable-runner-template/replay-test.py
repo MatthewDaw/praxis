@@ -760,6 +760,10 @@ SCENARIOS += _sweep_concurrency.SCENARIOS
 _wait_normalization = load(HERE, "replay_wait_normalization_scenarios")
 SCENARIOS += _wait_normalization.SCENARIOS
 
+# Disjoint frozen-source full browser suites retain shard lane ownership and exact coverage.
+_final_browser = load(HERE, "replay_final_browser_scenarios")
+SCENARIOS += _final_browser.SCENARIOS
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])

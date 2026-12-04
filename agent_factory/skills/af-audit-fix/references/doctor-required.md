@@ -140,3 +140,15 @@ continuation admission. Use the generic `campaign_core.normalize_wait_checkpoint
 validate registered source/turn identity, keep source drift blocked, preserve the original checkpoint by hash and wake only
 on changed observations. Definite job exit ends a model wait, never proves a gate passed or a required family complete.
 See [debt-campaign.md](debt-campaign.md).
+
+
+For the final remaining families, prefer one explicit union batch when repeated cold setup dominates. Preserve positive
+current-base characterization before each production migration, all required critical coverage, the family-to-receipt mapping
+and the original exhausted history/budgets. Combine setup and exact-source execution only; required work still needs real shared
+production code, migrated callers, old copies removed and normal formal gates. See [debt-campaign.md](debt-campaign.md).
+
+
+When `FLAG BROWSER_SERIAL` reports a large collected final suite on one worker, use disjoint spec-file shards on authorized,
+independent exact-source lanes with the final-browser helper. Preserve gate order, memory admission, registered ownership and
+full listed identity union; a complete census is only input to the normal regression/positive checks. Protect coordinator-owned
+extra lanes from admission, idle reaping and resume until authoritative settlement. Never rerun an already valid full gate.

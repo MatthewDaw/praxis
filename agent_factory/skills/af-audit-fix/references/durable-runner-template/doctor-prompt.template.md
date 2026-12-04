@@ -71,3 +71,10 @@ Append to `$A/{{DOCTOR_DIR}}/doctor.log`, exactly:
     praxis: <the sha of your commit on doctor/ports that ports the generic part of this fix, or "nothing generic" (a FIXED entry without this line is recorded as `praxis: MISSING`)>
     undo: <only if you changed something>
 A FIXED entry carries a `praxis:` line, always. OK only if work landed since the last run, throughput is normal, and you found no clear waste. (In a campaign an unexplained efficiency FLAG is itself clear waste, so it is never OK.) CONTINUING if a fix is underway but not finished in this run: write a concrete plan and your state to `doctor-plan.md` in the doctor directory (done, next, how to verify, what was tried); the next run starts at once from it. There is NO STUCK verdict: it is rejected and recorded as CONTINUING. Also refresh the status block at the top of the morning report with one plain sentence on progress and speed.
+
+
+- A final browser census with thousands of listed cases can remain serial because its config has one worker. Measure the actual
+  list, worker count and timing receipts (`BROWSER_SERIAL`), then use whole-file shards on explicitly authorized independent
+  fixture lanes at the same frozen SHA. Keep cheap gates first, memory bounds, registered coordinator/shard ownership and exact
+  complete union; protect pending/live/unknown shard lanes from idle reaping. Shared setup or union batching never waives positive
+  current-base characterization, critical per-family coverage, real production centralization or exhausted historical evidence.

@@ -313,6 +313,53 @@ def resolve(a, log, runner=None):
     return (0 if summary["complete"] else 1), summary
 
 
+def candidate_identity(tree, sha):
+    """A candidate cache receipt names committed runtime inputs, never a moving tree."""
+    def git(*args):
+        r = subprocess.run(["git", "-C", str(tree), *args], capture_output=True, text=True, timeout=60)
+        if r.returncode:
+            raise ValueError("candidate tree is unavailable")
+        return r.stdout.strip()
+    expected = git("rev-parse", "--verify", sha + "^{commit}")
+    if git("rev-parse", "HEAD") != expected or git("status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError("candidate must be committed, clean and at --sha")
+    return expected
+
+
+def resolve_candidate(a, log, runner=None):
+    """The same bounded census on the candidate, with exact-tree admission per batch.
+
+    Keep the existing live run when adopting this helper. Retrying this command
+    reuses complete per-file receipts; --no-cache remains the one live replay.
+    """
+    def refuse(message):
+        summary = {"complete": False, "source": "invalid", "note": message}
+        write_receipt(a.out, {}, summary)
+        log("candidate-results: " + message)
+        return 1, summary
+    if not a.tree or a.kind != "playwright":
+        return refuse("--tree and --kind playwright are required")
+    try:
+        sha = candidate_identity(a.tree, a.sha)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return refuse(str(exc))
+    calls = 0
+    def guarded(kind, tree, workspace, files, lane):
+        nonlocal calls
+        candidate_identity(tree, sha)
+        result = (runner(kind, tree, workspace, files, lane) if runner else
+                  run_playwright(tree, files, lane, log, a.item, prepare=calls == 0))
+        calls += 1
+        candidate_identity(tree, sha)
+        return result
+    try:
+        rc, summary = resolve(a, log, guarded)
+        candidate_identity(a.tree, sha)  # includes the all-cache-hit path
+        return rc, summary
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return refuse(str(exc))
+
+
 def build_parser(ap):
     ap.add_argument("--kind", choices=["playwright", "vitest"], required=True)
     ap.add_argument("--sha", required=True, help="the base commit (debt/main sha the candidate branched from, or the merged-in debt/main tip)")
