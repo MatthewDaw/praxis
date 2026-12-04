@@ -910,5 +910,8 @@ SCENARIOS += _readonly_worker_argv.SCENARIOS
 _corrected_batch_hold=load(HERE,'replay_corrected_batch_hold_scenarios')
 SCENARIOS += _corrected_batch_hold.SCENARIOS
 
+_unpublished_preparation=load(HERE,'replay_unpublished_preparation_scenarios')
+SCENARIOS += _unpublished_preparation.SCENARIOS
+
 if __name__ == "__main__":
     raise SystemExit(main())
