@@ -250,6 +250,11 @@ def orphan_gates(K, st):
     return out
 
 
+def managed_worker_ooms(K,stamp):
+    import worker_memory
+    return worker_memory.archived_ooms(K.A,stamp)
+
+
 def managed_worker_memory(K, stamp):
     import worker_memory
     try:
@@ -291,7 +296,7 @@ def gather(K, since):
     engine = [r for r in read_jsonl(K.SH / "engine/events.jsonl") if float(r.get("ts") or 0) >= since]
     queued_scope, orphan = queued_scope_waits(K, st, logs), orphan_gates(K, st)
     import writer_preparation
-    return {"writer_preparation_waits": writer_preparation.waits(K.A, since, time.time()), "worker_memory": managed_worker_memory(K,time.time()), "browser_serial": browser_serial(st, since, time.time()), "campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
+    return {"worker_ooms":managed_worker_ooms(K,time.time()),"writer_preparation_waits": writer_preparation.waits(K.A, since, time.time()), "worker_memory": managed_worker_memory(K,time.time()), "browser_serial": browser_serial(st, since, time.time()), "campaign_deadlocks": campaign_deadlock(st, time.time()), "orphan_gates": orphan, "queued_scope_waits": queued_scope, "turns": turns, "chunks": chunks, "ledger": ledger, "logs": logs, "capacity": capacity, "engine": engine,
             "conc": list(K.CONCURRENCY), "state_conc": st.get("concurrency"), "lanes": {"reserved": list(K.RESERVED_LANES), "held": sorted(K.lane_holders(st))}}
 
 
@@ -356,6 +361,9 @@ def analyze(d, window_s, now):
     for row in rep['writer_preparation_waits']:
         flags.append(f"FLAG WRITER_PREPARATION_HOLD [{wl}] case {row['case']}: source-bound accepted failure held {row['waited_s']}s behind occupied verification lane -> fix: source-only-preparation (reserve model/warming memory; retain unverified owned WIP; same attempt/time budget; browser and landing gates remain mandatory)")
     import worker_memory
+    rep['worker_ooms']=worker_memory.ooms(d.get('worker_ooms',[]),since,now)
+    for row in rep['worker_ooms']:
+        flags.append(f"FLAG BROWSER_WORKER_OOM [{wl}] {row['unit']}: exact-source native browser child OOM-killed (observed peak {row.get('memory_peak_mb')}MiB); original failed checkpoint retained -> fix: owned-missing-only-browser-recovery (sealed job/journal/source proof, new registered output, bounded self cap and smaller native batches; unchanged host floor, no foreign action or final closure)")
     rep['dependency_copies']=worker_memory.dependency_copies(d.get('worker_memory',[]),since,now)
     for row in rep['dependency_copies']:
         flags.append(f"FLAG DEPENDENCY_COPY [{wl}] {row['unit']}: full installed dependency copy in source-bound cold setup after {row['elapsed_s']}s -> fix: sparse-hardlinked-preparation (exact installed-lock provenance, sparse project checkout and same-filesystem hardlinks; archive partial setup, no full-copy fallback)")

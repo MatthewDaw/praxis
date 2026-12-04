@@ -59,3 +59,43 @@ def dependency_copies(rows,since,stamp):
                 found[(row['unit'],row['sha'],row['started'])]=row
         except (ValueError,TypeError,KeyError):continue
     return list(found.values())
+
+def archived_ooms(root,stamp):
+    """Only sealed, declared final browser jobs; never enumerate foreign services."""
+    import unit_content as U
+    root=Path(root).resolve();path=root/'shared/worker-oom-events.jsonl';out=[]
+    try:lines=path.read_text().splitlines()
+    except OSError:return out
+    for line in lines:
+        try:
+            row=json.loads(line)
+            if row.get('schema')!=1:continue
+            values={}
+            for key in ('declared_lease','job','native_metadata','journal'):
+                source=Path(row[key]['path']).resolve()
+                if not source.is_relative_to(root):raise ValueError('foreign resource evidence')
+                U.checked_artifact(row[key])
+                values[key]=U.read(source)
+            lease,job,meta=values['declared_lease'],values['job'],values['native_metadata'];unit=job['unit'];sha=lease['sha'];started=float(job['started'])
+            if (lease.get('owner')!='final-gate' or unit not in lease.get('lanes',{}).values() or not re.fullmatch('[a-f0-9]{40}',sha)
+                or not re.fullmatch(r'[a-z0-9-]+\.service',unit) or meta.get('sha')!=sha or meta.get('kind')!='playwright'
+                or job.get('turn_dir')!=lease.get('turn_dir')):continue
+            events=[(int(e['__REALTIME_TIMESTAMP'])/1000000,str(e.get('message',''))) for e in values['journal'].get(unit,{}).get('rows',[])]
+            if not any(abs(ts-started)<5 and message.startswith('Started '+unit) for ts,message in events):continue
+            killed=[ts for ts,message in events if message.startswith(unit+':') and "Failed with result 'oom-kill'" in message and started<=ts<=stamp]
+            if len(killed)!=1 or not started<=float(meta.get('ts',0))<=killed[0]:continue
+            peak=None
+            for _,message in events:
+                match=re.search(r'([0-9.]+)([KMGT]) memory peak',message)
+                if match:peak=round(float(match[1])*{'K':1/1024,'M':1,'G':1024,'T':1024**2}[match[2]],1)
+            out.append(dict(unit=unit,sha=sha,started=started,ts=killed[0],verified_native_oom=True,memory_peak_mb=peak,proof=row))
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):continue
+    return out
+
+def ooms(rows,since,stamp):
+    found={}
+    for row in rows:
+        try:
+            if row.get('verified_native_oom') is True and since<=float(row['ts'])<=stamp and re.fullmatch(r'[a-z0-9-]+\.service',row['unit']) and re.fullmatch('[a-f0-9]{40}',row['sha']):found[(row['unit'],row['sha'],row['started'])]=row
+        except (ValueError,TypeError,KeyError):continue
+    return list(found.values())

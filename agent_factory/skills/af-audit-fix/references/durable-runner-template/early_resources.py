@@ -62,6 +62,10 @@ def retire(root,data,cfg,recovery_leases,*,campaign_locked=False):
         return path,int(match.group(1))
     parent_log,parent_rc=log_for(d['parent_unit'])
     if parent_rc==0:return {'phase':'waiting','why':'successful browser uses normal final closure'}
+    reconciled=None
+    if d.get('browser_reconciliation'):
+        import final_reconciliation
+        reconciled=final_reconciliation.selected(root,d,cfg)
     ready=lease.get('readiness',{})
     if set(ready)!=wanted:raise ValueError('browser plan provenance missing')
     directories={Path(path).resolve().parent for path in ready.values()}
@@ -75,10 +79,12 @@ def retire(root,data,cfg,recovery_leases,*,campaign_locked=False):
     files=[f for group in plan['files'].values() for f in group]
     if len(files)!=len(set(files)):raise ValueError('overlapping native browser files')
     fingerprint=base_cache.fingerprint('playwright',Path(d['tree']))
+    if reconciled:artifacts.append(Path(d['browser_reconciliation']['path']))
     for lane,unit in lease['lanes'].items():
+        if reconciled:unit=reconciled['reports'][lane]['unit']
         log,rc=log_for(unit)
         if rc:raise ValueError('browser collector did not finish successfully')
-        report_path=directory/('lane'+lane+'-results.json');meta_path=Path(str(report_path)+'.meta.json');meta=read(meta_path)
+        report_path=Path(reconciled['reports'][lane]['report']['path']) if reconciled else directory/('lane'+lane+'-results.json');meta_path=Path(str(report_path)+'.meta.json');meta=read(meta_path)
         if meta.get('complete') is not True or meta.get('sha')!=d['sha'] or meta.get('fingerprint')!=fingerprint:raise ValueError('incomplete or foreign browser collector')
         report=gate_compare.load(report_path)
         for identity,status in report.items():

@@ -241,4 +241,26 @@ def sc_checker_history_role_admission(e):
     assert calls==[('resolve','audit-checker-hard'),('bind',['audit-checker-hard']),('wrap','audit-checker-hard','codex')],calls
     assert plan['engine']=='codex' and plan['model']=='opus' and plan['readonly']==['ro'] and plan['writable']==['rw']
 
-SCENARIOS=[sc_checker_history_role_admission,sc_early_failed_resources,sc_early_cheap_failure_separation,sc_early_stream_accepted_results,sc_cold_prepare_sparse_hardlinks,sc_worker_memory_cap,sc_early_overlap_normal_tick_activation,sc_early_overlap_real_attached_publication,sc_early_overlap_shared_holds_and_driver_hook]
+
+
+def sc_final_recovery_owned_missing_only_protocol(e):
+    import io,unittest
+    e.mod('final_recovery');tests=e.mod('test_final_recovery');output=io.StringIO()
+    result=unittest.TextTestRunner(stream=output,verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(tests.RecoveryTests))
+    assert result.testsRun==6 and result.wasSuccessful(),output.getvalue()
+
+
+
+def sc_final_reconciliation_failed_native_lineage(e):
+    for name in ('unit_content','final_reconciliation','early_resources','early_audit','final_browser','base_cache','gate_compare'):e.mod(name)
+    # Concrete two-file Git-independent native census: complete recovery plus
+    # positive-skip retention and live/unknown/partial/foreign/tamper refusals.
+    e.mod('test_final_reconciliation')
+
+
+
+def sc_browser_worker_oom_verified_diagnosis(e):
+    for name in ('unit_content','worker_memory','efficiency'):e.mod(name)
+    e.mod('test_worker_oom')
+
+SCENARIOS=[sc_browser_worker_oom_verified_diagnosis,sc_final_reconciliation_failed_native_lineage,sc_final_recovery_owned_missing_only_protocol,sc_checker_history_role_admission,sc_early_failed_resources,sc_early_cheap_failure_separation,sc_early_stream_accepted_results,sc_cold_prepare_sparse_hardlinks,sc_worker_memory_cap,sc_early_overlap_normal_tick_activation,sc_early_overlap_real_attached_publication,sc_early_overlap_shared_holds_and_driver_hook]

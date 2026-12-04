@@ -220,6 +220,13 @@ def drive(root,*,dry=False,campaign_locked=False):
    if cfg.get('result_stream_unit'):ensure_stream(root,cfg)
    if cfg.get('retire_failed_browser_resources') is True:
     import early_resources
+    if data.get('browser_recovery_request') and not data.get('browser_reconciliation'):
+     import final_reconciliation
+     jobs=[read(path) for path in (Path(data['turn_dir'])/'jobs').glob('*.json')]
+     if jobs and all(final_browser.unit_state(job['unit'])=='inactive' for job in jobs):
+      with (Path(root)/'shared/final-browser-leases.lock').open('a') as lock:
+       fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+       data=final_reconciliation.publish(root,data,cfg,data['browser_recovery_request'],campaign_locked=campaign_locked,lease_locked=True)
     early_resources.retire(root,data,cfg,_adapter(root,cfg).recovery_leases,campaign_locked=campaign_locked)
   live=final_browser.unit_state(cfg['audit_unit'])
   return {'phase':'active' if live=='active' else 'not-ready','why':'normal audit worker census: '+live}
