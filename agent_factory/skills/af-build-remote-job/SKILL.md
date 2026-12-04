@@ -103,7 +103,7 @@ the isolated artifacts without changing the project or starting anything.
 
 ## Install the doctor (default, required)
 
-The managed runtime gets the doctor like every unattended run (`../af-audit-fix/references/doctor-required.md`). After the setup
+The managed runtime gets the doctor by default, like every unattended run (`../af-audit-fix/references/doctor-required.md`). After the setup
 command succeeds, on the same host, with the actual runtime directory and project:
 
 ```sh
@@ -111,9 +111,9 @@ python3 "$FACTORY/skills/af-audit-fix/references/durable-runner-template/doctor_
   --root ~/.praxis/runtimes/"$PROJECT" --prefix praxis-af-"$PROJECT" --enable
 ```
 
-Then set `doctor.json` there (`goal`: finish the build set; `status_commands`: `~/.praxis/runtimes/<project>/bin/af-runtime observe`,
-the service journal) and delete `doctor/doctor-prompt.md` so the next install re-renders it. It is top-tier, wakes 20 minutes after
-its last run ends, may run 90 minutes with 6 GB, and never touches another project's services. Skip it only when the owner says so.
+Optionally name the project in `doctor.json` there (and delete `doctor/doctor-prompt.md` to re-render). It asks three questions (running? as fast as
+it should? can it run faster?), wakes 5 minutes after its last run ends, runs at most 45 minutes with 6 GB, and has permission to do anything needed to get the
+build running. Installed by default; skip it only when the owner says so.
 
 ## Confirm and return
 

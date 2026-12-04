@@ -73,12 +73,10 @@ An explicitly owner-authorized merge-first overlap may publish a clean exact sna
 
 ## Doctor (required for every unattended run)
 
-Every unattended run installs and enables the doctor by default: one top-tier AI fixer that asks three questions every run (is it
-not running, is it not running as fast as it normally does, is there a clear source of waste, found from first principles and not
-from a checklist), judges by outcomes (landed shas, metric deltas, state changes) never activity, and builds the fix itself within
-hard safety limits. `install-units.sh` installs it with the runner (opt out only with `NO_DOCTOR=1`); a run without the audit
-runner uses `doctor_kit.py install --enable`. After every generic fix the doctor also makes it permanent: it ports the fix, docs, a ledger row and a failing-on-old replay scenario
-into a Praxis worktree and commits (never pushes); a sync timer outside its sandbox rebases, re-tests and fast-forward pushes it. Full rules, limits and install steps: [doctor-required.md](references/doctor-required.md).
+Every unattended run installs and enables the doctor by default: one AI fixer that asks three questions every run (is it running, is it
+running as fast as it should, can it run faster) and has permission to do anything needed to get the job running; nothing else is injected into its
+prompt (owner 2026-12-04), it runs under a lock with a 45-minute cap and restarts 5 minutes after its last run ends. `install-units.sh` installs it with the runner (opt out only with `NO_DOCTOR=1`); a run without the audit
+runner uses `doctor_kit.py install --enable`. A separate sync timer (`<prefix>-praxis-sync`) still pushes any commits on the Praxis `doctor/ports` worktree. Full rules, limits and install steps: [doctor-required.md](references/doctor-required.md).
 
 ## Prepare and audit
 

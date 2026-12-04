@@ -1,9 +1,9 @@
 [Unit]
-Description=@PREFIX@ doctor wake, 20 min after the previous run ends
+Description=@PREFIX@ doctor wake, 5 min after the previous run ends
 
 [Timer]
 OnBootSec=5min
-OnUnitInactiveSec=20min
+OnUnitInactiveSec=5min
 
 [Install]
 WantedBy=timers.target

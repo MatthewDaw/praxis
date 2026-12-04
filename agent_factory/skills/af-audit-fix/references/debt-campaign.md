@@ -117,7 +117,7 @@ move, ops-notes UNDO line.
 
 Operate: `driver status`; `driver pause <reason>` / `driver resume` (running turns finish); `driver run-item <id> --mode <m>`.
 
-## The doctor: one simple AI fixer (2026-12-02; UPDATED 2026-12-03)
+## The doctor: one simple AI fixer (2026-12-02; UPDATED 2026-12-03; SUPERSEDED 2026-12-04: three questions plus permission, see doctor-required.md; the details below are history)
 
 > Authoritative now: [doctor-required.md](doctor-required.md). Since 2026-12-03 the doctor ALWAYS runs at the top tier (no Sonnet default, no escalation ladder), wakes 20 minutes after its previous run ends, may run 90 minutes with 6 GB, asks three questions every run (not running, not as fast as normal, a source of waste found from first principles), and judges by outcomes. The bullets below are the 2026-12-02 history; where they differ, doctor-required.md wins.
 
@@ -280,9 +280,8 @@ up on ideas like that so that next time I ask there won't be any obvious ways to
 
 - **`efficiency` (driver command, `efficiency.py`)** reports minutes, outcome mix, minutes per landing, revert/failure causes, gate order and time to first failure,
   idle capacity, overlap conflicts, base-cache hit rate and tokens per landing per item and per chunk kind, and prints FLAG lines with a fix category
-  (rules: NONLANDING, SLOW_LANDING, LONG_TURN, UNUSED_CAPACITY, GATE_ORDER, REPEATED_REVERT, BASE_CACHE, OVERLAP, NO_LANDING; see doctor-required.md). The doctor prompt
-  requires running it and acting on every FLAG (fix, or one line in doctor.log saying why it is not waste), `doctor.template.sh` puts the open flags in the header
-  and records `flags: MISSING` when an entry does not answer them, and a speed-up the owner finds that no FLAG named is a doctor failure that adds a new FLAG rule + test.
+  (rules: NONLANDING, SLOW_LANDING, LONG_TURN, UNUSED_CAPACITY, GATE_ORDER, REPEATED_REVERT, BASE_CACHE, OVERLAP, NO_LANDING; see doctor-required.md). The doctor is now
+  minimal (2026-12-04, doctor-required.md): its prompt no longer requires running it and nothing is injected, so the report is for the run's own tooling and the owner.
   The driver samples capacity every tick (`capacity.jsonl`: memory, running, ready, waiting) so idle slots are measured, not guessed.
 - **Six speed-ups**, each enforced by code, not only by prompt:
   1. *Move-only structure splits* (`move_only.cjs`, command `move-only`, tier `move-only`): a split that moves whole top-level declarations unchanged into new modules and

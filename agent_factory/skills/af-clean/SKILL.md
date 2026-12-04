@@ -179,9 +179,8 @@ item faces.
 
 A run that will go on without you (a large repo, a scheduled or remote `--apply`, a multi-hour validation) installs and enables the
 doctor by default, before starting: `python3 ../af-audit-fix/references/durable-runner-template/doctor_kit.py install --root <run dir>
---prefix <prefix> --enable --env-file <model env file>`, then set `<run dir>/doctor.json` (goal, status commands). It asks three
-questions every run (not running, not as fast as normal, a source of waste found from first principles), judges by outcomes, and
-fixes what it finds within hard limits. See "Doctor (required for every unattended run)" in
+--prefix <prefix> --enable --env-file <model env file>`, (optionally name the project in `<run dir>/doctor.json`). It asks three
+questions every run (is it running, is it running as fast as it should, can it run faster) and may do anything needed to get the run going. See "Doctor (required for every unattended run)" in
 `../af-audit-fix/references/doctor-required.md`. A short interactive run does not need it.
 
 ## Never

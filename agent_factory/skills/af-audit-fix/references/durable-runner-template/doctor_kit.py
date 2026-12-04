@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
-"""Doctor kit: render and install the ONE AI fixer every unattended run gets (see "Doctor" in durable-local-runner.md).
+"""Doctor kit: render and install the ONE AI fixer every unattended run gets (see doctor-required.md).
 
     doctor_kit.py render  --root R [--config doctor.json]   print the rendered prompt
     doctor_kit.py install --root R --prefix P [--units] [--enable] [--env-file F]
                                                             write R/doctor/{doctor.sh,doctor-prompt.md}, R/doctor.json (never
-                                                            overwrites an existing doctor.json or a prompt the doctor has evolved);
-                                                            --units renders <prefix>-doctor.{service,timer} into ~/.config/systemd/user,
-                                                            --enable also runs `systemctl --user enable --now <prefix>-doctor.timer`
-                                                            (the standalone path for af-build and af-clean runs; install-units.sh does
-                                                            the same for the audit runner)
-install-units.sh calls `install` and enables <prefix>-doctor.timer by default, so af-build, af-clean and af-audit-fix runs
-all get the doctor without configuration. The prompt asks three questions every run (not running? not as fast as normal?
-a clear source of waste, found from first principles?) and judges by outcomes, never by activity. Since row 140 it also makes every
-generic fix permanent: it ports it into a Praxis worktree (commit only; the sandbox has no ~/.ssh) and <prefix>-praxis-sync.timer pushes it."""
+                                                            overwrites an existing doctor.json or prompt); --units renders
+                                                            <prefix>-doctor.* and <prefix>-praxis-sync.* into ~/.config/systemd/user,
+                                                            --enable also enables the timers
+install-units.sh calls `install` and enables <prefix>-doctor.timer by default, so af-build, af-clean and af-audit-fix runs all get
+the doctor. The prompt is three questions and a permission line (owner 2026-12-04); nothing else is ever injected into it."""
 from __future__ import annotations
 
 import argparse
@@ -26,15 +22,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DEFAULTS = {
     "project": "this project",
-    "goal": "keep the run moving to true completion, as fast as is safe.",
-    "spec_files": "shared/lessons.md (read the relevant entries), owner-rules.md",
-    "status_commands": "the run's status command, the tails of its logs, `git log` on its landing branch",
-    "protected_services": "services of other projects, the Praxis API",
-    "never_extra": "",
-    "extra_questions": "",
+    "run_dir": "",   # empty: the run root passed to render/install
     "doctor_dir": "doctor",
-    "praxis_worktree": "$HOME/praxis-doctor",
-    "praxis_skill_dir": "agent_factory/skills/af-audit-fix",
 }
 PLACEHOLDER = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 
@@ -46,15 +35,12 @@ def load_config(path: Path | None) -> dict:
     return cfg
 
 
-def render_prompt(cfg: dict | None = None, template: Path | None = None) -> str:
-    """One pass of plain {{KEY}} replacement (values may hold any braces). Raises on a placeholder with no value."""
+def render_prompt(cfg: dict | None = None, template: Path | None = None, root: Path | str = "") -> str:
+    """One pass of plain {{KEY}} replacement. Only PROJECT, RUN_DIR and DOCTOR_LOG (a path) exist. Raises on a placeholder with no value."""
     cfg = {**DEFAULTS, **(cfg or {})}
     text = (template or HERE / "doctor-prompt.template.md").read_text()
-    values = {k.upper(): str(v) for k, v in cfg.items()}
-    if values.get("NEVER_EXTRA"):
-        values["NEVER_EXTRA"] = " " + values["NEVER_EXTRA"].strip()
-    if values.get("EXTRA_QUESTIONS"):
-        values["EXTRA_QUESTIONS"] = "\n" + values["EXTRA_QUESTIONS"].strip() + "\n"
+    run_dir = str(cfg["run_dir"] or root)
+    values = {"PROJECT": str(cfg["project"]), "RUN_DIR": run_dir, "DOCTOR_LOG": os.path.join(run_dir, str(cfg["doctor_dir"]), "doctor.log")}
     missing = sorted({m for m in PLACEHOLDER.findall(text) if m not in values})
     if missing:
         raise KeyError(f"doctor prompt placeholders without a value: {missing}")
@@ -78,8 +64,8 @@ def install(root: Path, prefix: str) -> list[str]:
         shutil.copyfile(HERE / "doctor.example.json", conf)
         done.append(str(conf))
     prompt = d / "doctor-prompt.md"
-    if not prompt.exists():   # a doctor that evolved its example list keeps it; re-render by deleting the file
-        prompt.write_text(render_prompt(load_config(conf)))
+    if not prompt.exists():   # re-render by deleting the file
+        prompt.write_text(render_prompt(load_config(conf), root=root))
         done.append(str(prompt))
     (root / "shared").mkdir(exist_ok=True)
     return done
@@ -116,7 +102,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     root = Path(a.root)
     if a.cmd == "render":
-        sys.stdout.write(render_prompt(load_config(Path(a.config) if a.config else root / "doctor.json")))
+        sys.stdout.write(render_prompt(load_config(Path(a.config) if a.config else root / "doctor.json"), root=root))
         return 0
     for line in install(root, a.prefix):
         print("installed", line)

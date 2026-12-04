@@ -1360,13 +1360,11 @@ any other — external signal, recorded on the ticket, fail-closed.
 
 ## Doctor (required for every unattended run)
 
-An unattended build installs and enables the doctor by default: one top-tier AI fixer, woken 20 minutes after its previous run ends,
-that asks every run (1) is it not running, (2) is it not running as fast as it normally does, (3) is there a clear source of waste
-(found from first principles, not from a checklist), judges by outcomes (tickets finished, validations passed, commits landed), never
-by workers merely running, and builds the fix itself within hard limits. `af-runtime-setup.py --start` is followed by
+An unattended build installs and enables the doctor by default: one AI fixer, woken 5 minutes after its previous run ends (45-minute cap),
+that asks every run (1) is it running, (2) is it running as fast as it should, (3) can it run faster, and has permission to do anything needed to
+get the job running again. Nothing else is injected into its prompt. `af-runtime-setup.py --start` is followed by
 `python3 agent_factory/skills/af-audit-fix/references/durable-runner-template/doctor_kit.py install --root ~/.praxis/runtimes/<project>
---prefix praxis-af-<project> --enable` (af-build-remote-job does this as part of launch); set `doctor.json` `status_commands` to
-`af-runtime observe`. Authoritative text, limits and install steps: `../af-audit-fix/references/doctor-required.md`.
+--prefix praxis-af-<project> --enable` (af-build-remote-job does this as part of launch); `doctor.json` only names the project. Authoritative text, limits and install steps: `../af-audit-fix/references/doctor-required.md`.
 
 ## Efficient unattended workflow
 

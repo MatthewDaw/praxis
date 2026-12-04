@@ -1,9 +1,10 @@
 """Replay scenarios for clean repair (cleaning as part of audit-and-fix) and the doctor every unattended run gets.
 Each runs against fake_project.FakeProject (no real app, laptop, network or model); replay-test.py runs them after the kit's.
-Rows: RT:sc_gate_clean_repair, RT:sc_hotspot_trigger, RT:sc_cleanup_lane, RT:sc_doctor_template (incident-ledger rows 134-136)."""
+Rows: RT:sc_gate_clean_repair, RT:sc_hotspot_trigger, RT:sc_cleanup_lane, RT:sc_doctor_template (incident-ledger rows 134-136, 222)."""
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -279,81 +280,52 @@ def sc_phase0_guards_and_safety_net(e):
 
 # ---- the doctor ----------------------------------------------------------------------------------------------------
 def sc_doctor_template(e):
-    """The doctor template renders for any project and keeps what the owner asked for: three questions every run, a verdict by
-    OUTCOMES, new waste found from first principles (known patterns only calibrate), the safety discipline, top tier, 20 min / 90 min /
-    6 GB, a single-doctor lock; af-build, af-clean and af-audit-fix all point at it and install it by default."""
+    """Row 222 (owner 2026-12-04): the doctor is three questions plus a permission line and nothing else. The rendered prompt holds exactly those; running the
+    TEMPLATE doctor.sh with a fake `claude` hands the model that prompt byte for byte (no header, plan, flags, history, deadline); the lock and the 45-minute
+    cap are present; the timer starts the next run 5 minutes after the last ends; af-build, af-clean and af-audit-fix still say the doctor is installed by default."""
+    import os, tempfile
     dk = e.mod("doctor_kit")
-    text = dk.render_prompt({"project": "acme storefront audit", "goal": "finish the audit"})
-    check("{{" not in text and "MVPVU" not in text.upper() and "mvpvue" not in text, "no placeholder left, no project hard-wired")
-    for q in ("## 1. Is it not running?", "## 2. Is it not running as fast as it normally does?", "## 3. Is there a clear source of waste?"):
-        check(q in text, f"question missing: {q}")
-    check("for every \"yes\" make the fix yourself, fully, in this run" in text, "builds the fix itself, fully")
-    check("Judge by OUTCOMES (landed shas, metric deltas, items changing state), never by activity" in text, "outcome rule")
-    check("OK only if work landed since the last run, throughput is normal, and you found no clear waste" in text, "what OK means")
-    for must in ("Find NEW waste, not only the kinds already seen", "from first principles",
-                 "per-turn and per-gate durations", "tokens and cost per landed change",
-                 "skipped, cached, shared, batched, parallelized, made cheaper, or done once",
-                 "are NOT the list to check; a run that only re-checks them has not answered this question",
-                 "append it as a new example line to this list", "AND as a line in `shared/lessons.md`"):
-        check(must in text, f"waste wording missing: {must}")
-    for pattern in ("base-tree runs re-run for every chunk (cache per sha)", "Gates heavier than the risk", "Tiny chunks", "Serial ordering",
-                    "perfection gates", "RAM-backed /tmp junk", "Dev servers where a built app would do", "Retry loops",
-                    "Activity-based watchers", "Full node_modules copies", "duplicate media"):
-        check(pattern.lower() in text.lower(), f"waste example missing: {pattern}")
-    for must in ("STAGING copy", "verified BACKUP", "ATOMIC install", "UNDO", "MEASURE the speed difference", "full authority to edit pipeline code"):
-        check(must in text, f"safety discipline missing: {must}")
-    custom = dk.render_prompt({"project": "p", "extra_questions": "## 4. Extra\nAsk it.", "never_extra": "Never touch the billing service."})
-    check("## 4. Extra" in custom and "Never touch the billing service." in custom, "per-project additions render")
-    try:
-        dk.render_prompt({}, template=HERE / "doctor.template.sh")   # {{...}} free script renders as itself; a bad key must raise
-    except KeyError:
-        pass
+    text = dk.render_prompt({"project": "acme storefront audit", "run_dir": "/srv/acme"})
+    check("{{" not in text, "no placeholder left")
+    questions = [l for l in text.splitlines() if re.match(r"\d+\. ", l)]
+    check(questions == ["1. Is it running?", "2. Is it running as fast as it should?", "3. Can it run faster?"], f"exactly the three questions, got {questions}")
+    perm = "You have permission to do anything needed to get the job running again and running faster."
+    check(perm in text, "the permission line")
+    check(len(text.splitlines()) <= 10 and len(text) < 700, "the prompt stays minimal")
+    for old in ("BLOCKER-ONLY", "CONTINUING", "FLAG", "deadline", "Make it permanent", "waste", "Header", "praxis", "efficiency"):
+        check(old.lower() not in text.lower(), f"old prompt content came back: {old}")
     script = (HERE / "doctor.template.sh").read_text()
-    check('MODEL=${DOCTOR_MODEL:-opus}' in script and "flock -n 9" in script and "SKIPPED: another doctor" in script, "top tier, one doctor at a time")
-    check("DOCTOR_TIMEOUT_S:-10500" in script and "doctor.lock" in script, "3 hours of runtime (the next run continues), one lock")
+    check("flock -n 9" in script and "doctor.lock" in script and "SKIPPED: another doctor" in script, "the lock")
+    check("2700" in script and "5400" not in script, "45-minute run cap")
+    for old in ("# Header", "efficiency", "doctor-trigger", "flags: MISSING", "praxis: MISSING", "tail -n 16"):
+        check(old not in script, f"doctor.sh injects or checks context again: {old}")
     svc = (HERE / "systemd/PREFIX-doctor.service").read_text()
     tmr = (HERE / "systemd/PREFIX-doctor.timer").read_text()
-    check("MemoryMax=6G" in svc and "RuntimeMaxSec=95min" in svc and "OnUnitInactiveSec=20min" in tmr, "6 GB, 95 min unit cap, every 20 min after the last run ends")
+    check("RuntimeMaxSec=45min" in svc and "TimeoutStartSec=45min" in svc and "OnUnitInactiveSec=5min" in tmr and "20min" not in tmr, "45 min cap; next run 5 min after the last ends")
+    root = Path(tempfile.mkdtemp(prefix="dd-min-", dir=e.tmp))
+    home = root / "home"
+    (home / ".local/bin").mkdir(parents=True)
+    (root / "shared").mkdir(); (root / "doctor").mkdir()
+    (root / "doctor/doctor-prompt.md").write_text(dk.render_prompt({"project": "acme"}, root=root))
+    (home / ".local/bin/claude").write_text("#!/bin/bash\ncat >\"$FAKE_PROMPT\"\n")
+    (home / ".local/bin/claude").chmod(0o755)
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith(("PRAXIS_", "DOCTOR_", "GIT_"))}, "HOME": str(home), "DOCTOR_A": str(root), "FAKE_PROMPT": str(root / "fake-prompt.txt"), "DOCTOR_TIMEOUT_S": "60"}
+    (root / "shared/doctor-trigger.json").write_text('{"kind":"x","reason":"must not reach the prompt"}')
+    r = _sh(["bash", str(HERE / "doctor.template.sh")], env=env)
+    got = (root / "fake-prompt.txt").read_text()
+    check(got == (root / "doctor/doctor-prompt.md").read_text(), f"the model received more or less than the prompt:\n{got}\n{r.stderr[-300:]}")
+    check(not (root / "doctor/doctor.log").read_text().strip(), "doctor.sh writes no doctor.log lines of its own")
     skills = HERE.parents[2]
-    for name in ("af-audit-fix", "af-build", "af-clean"):
-        md = skills / name / "SKILL.md"
-        check(md.exists(), f"{md} missing")
-        s = md.read_text()
-        check("Doctor (required for every unattended run)" in s or "doctor-required.md" in s, f"{name}/SKILL.md must point at the doctor section")
-    # row 140: Make it permanent
-    check("## Make it permanent" in text and "Never push: your sandbox has no ssh keys" in text and "What counts as generic" in text and "no project paths, hostnames, names or secrets" in text
-          and "FAILS on the old template" in text and "replay-test: PASS" in text and 'praxis: <the sha of your commit on doctor/ports' in text and "nothing generic" in text, "the Make-it-permanent step")
-    check("praxis: MISSING" in script and "verdict=FIXED" in script and (HERE / "praxis-sync.template.sh").exists(), "doctor.sh flags a FIXED entry without a praxis line; the sync script ships")
-    check((HERE / "systemd/PREFIX-praxis-sync.service").exists() and "OnUnitInactiveSec=30min" in (HERE / "systemd/PREFIX-praxis-sync.timer").read_text()
-          and "InaccessiblePaths" not in "\n".join(l for l in (HERE / "systemd/PREFIX-praxis-sync.service").read_text().splitlines() if not l.startswith("#")), "sync unit: every 30 min, keeps ~/.ssh")
+    for name in ("af-audit-fix", "af-build", "af-clean", "af-build-remote-job"):
+        s = (skills / name / "SKILL.md").read_text()
+        check("doctor-required.md" in s and "doctor" in s and ("by default" in s), f"{name}/SKILL.md must say the doctor is installed by default and point at doctor-required.md")
+    check((HERE / "praxis-sync.template.sh").exists() and "OnUnitInactiveSec=30min" in (HERE / "systemd/PREFIX-praxis-sync.timer").read_text(), "the separate praxis-sync unit stays")
     shared = (skills / "af-audit-fix/references/doctor-required.md").read_text()
-    check("## Make it permanent" in shared and "praxis-sync" in shared, "doctor-required.md documents Make it permanent and the sync unit")
-    check("Doctor (required for every unattended run)" in shared and "install-units.sh" in shared and "NO_DOCTOR" in shared, "the shared doctor section")
+    check("three questions" in shared.lower() and "NO_DOCTOR" in shared and "install-units.sh" in shared, "doctor-required.md documents the minimal design and install")
 
 
 def _sh(cmd, cwd=None, env=None):
     return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
-
-
-def sc_doctor_flags_missing_praxis_line(e):
-    """Run the TEMPLATE doctor.sh end to end with a fake `claude`: a FIXED entry without a `praxis:` line gets `praxis: MISSING` appended, one with a line (a sha or
-    `nothing generic`) does not, an OK entry needs none, and the rendered prompt the model receives contains the Make-it-permanent step."""
-    import os, tempfile
-    for case, entry, expect_missing in (("fixed-no-line", "FIXED\n    found: x\n    changed: y\n", True), ("fixed-sha", "FIXED\n    found: x\n    changed: y\n    praxis: abc1234\n", False),
-                                        ("fixed-none", "FIXED\n    found: x\n    praxis: nothing generic\n", False), ("ok", "OK\n    found: on pace\n", False)):
-        root = Path(tempfile.mkdtemp(prefix=f"dd-{case}-", dir=e.tmp))
-        home = root / "home"
-        (home / ".local/bin").mkdir(parents=True)
-        (root / "shared").mkdir(); (root / "doctor").mkdir()
-        (root / "doctor/doctor-prompt.md").write_text(e.mod("doctor_kit").render_prompt({"project": "acme"}))
-        (home / ".local/bin/claude").write_text("#!/bin/bash\ncat >\"$FAKE_PROMPT\"\nrid=$(grep -o 'run id: dr-[0-9T]*' \"$FAKE_PROMPT\" | head -1 | cut -d' ' -f3)\n"
-                                                  "printf '%s %s verdict=%b' \"$(date +%Y-%m-%dT%H:%M:%S%z)\" \"$rid\" \"$FAKE_ENTRY\" >>\"$DOCTOR_A/doctor/doctor.log\"\n")
-        (home / ".local/bin/claude").chmod(0o755)
-        env = {**{k: v for k, v in os.environ.items() if not k.startswith(("PRAXIS_", "DOCTOR_", "GIT_"))}, "HOME": str(home), "DOCTOR_A": str(root), "FAKE_ENTRY": entry, "FAKE_PROMPT": str(root / "fake-prompt.txt"), "DOCTOR_TIMEOUT_S": "60"}
-        r = _sh(["bash", str(HERE / "doctor.template.sh")], env=env)
-        log = (root / "doctor/doctor.log").read_text()
-        check(("praxis: MISSING" in log) == expect_missing, f"{case}: praxis line handling wrong:\n{log}\n{r.stderr[-300:]}")
-        check("## Make it permanent" in (root / "fake-prompt.txt").read_text(), f"{case}: the doctor was not given the Make-it-permanent step")
 
 
 def sc_praxis_sync(e):
@@ -423,4 +395,4 @@ def sc_praxis_sync(e):
     check(json.loads(trig.read_text())["kind"] == "x", "a pending trigger must not be clobbered")
 
 
-SCENARIOS = [sc_gate_clean_repair, sc_hotspot_trigger, sc_cleanup_lane, sc_phase0_guards_and_safety_net, sc_doctor_template, sc_doctor_flags_missing_praxis_line, sc_praxis_sync]
+SCENARIOS = [sc_gate_clean_repair, sc_hotspot_trigger, sc_cleanup_lane, sc_phase0_guards_and_safety_net, sc_doctor_template, sc_praxis_sync]
