@@ -407,3 +407,35 @@ results refuse the receipt. Complete coverage retains test failures as failures:
 required positive-assertion checks before declaring a gate passed. `efficiency.browser_serial` measures the actual collected case
 and file counts, configured worker count and recorded non-inherited browser seconds; `FLAG BROWSER_SERIAL` recommends
 `disjoint-final-lanes` for a large one-worker final census without a parallel plan. It does not invent time savings.
+
+
+## Aggregate preparation and publication are separate (row 175)
+
+Do not wait for the audit's fix phase to launch isolated aggregate preparation and its gates. Once final gate and merge are done
+and an exact producer is ready, `integration_core.preparation_admission(items, producers, census_known=True)` admits that work
+even while the audit has live frozen-sweep windows or another owner has a publication hold. It neither installs a hold nor changes
+source, queue, pins, windows or verdicts. Its producer facts come from authoritative validation of the clean frozen SHA, inactive
+producer/empty jobs, original required-family/obligation catalog, actual production migration and positive characterization.
+`verified_source_sha`, `verified_obligations`, `production_ready` and `positive_characterization` are validator outputs, never
+self-declared readiness from the model. Every configured original obligation needs executed source-bound proof; do not shrink
+a catalog to the implemented subset. Domain-specific receipt validators stay in the project adapter.
+
+The isolated aggregate runs normal gates on its exact committed source. `verify_union_coverage` checks the required-family
+manifest against the complete selected unit/browser union. Preserve original exhausted failures and budgets; this overlap grants
+no correction or gate waiver. A missing publication hold during preparation is normal and must not trigger model churn.
+
+Only once the gated aggregate is actually ready to publish, acquire the locks shared with the real recheck and landing drivers
+(the template's `shared/recheck.lock` serializes the runner, and the normal landing transaction owns `shared/landing.lock`;
+include queue/hotspot locks when transferring ownership). Reread the current final state, authoritative live-window census,
+registered exact owner and landing tip under those locks. `integration_core.publication_plan` refuses an owner pause, unknown
+owner/source proof or changed landing-tip CAS; it waits for phase `fix` and a known map without live windows, and preserves a
+valid foreign hold. Only that boundary returns a five-minute owned hold plan. Persist its receipt and exact original hold bytes
+by hash before replacing the hold, then use the existing serialized landing transaction and expected-tip CAS. The pure helper
+never performs publication; callers must revalidate/abort on a changed source, tip, window or ownership fact. Release only the
+matching owned token after publication or definite owner exit, restoring still-valid original foreign bytes where applicable.
+Renew only for the same authoritative active owner while actual gated publication remains ready; never renew from unknown
+census or during long preparation. No new supervisor daemon is needed in the generic kit.
+
+A failed or timed-out service client does not prove the host failed to start. `startup_rollback_safe(owner_state, own_jobs)`
+permits reversal of transferred reservations only for an exact inactive owner and a known empty owned-job census. Active or
+unknown state retains ownership for the ordinary serialized controller to observe.

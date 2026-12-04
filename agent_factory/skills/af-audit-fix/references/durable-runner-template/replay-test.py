@@ -764,6 +764,10 @@ SCENARIOS += _wait_normalization.SCENARIOS
 _final_browser = load(HERE, "replay_final_browser_scenarios")
 SCENARIOS += _final_browser.SCENARIOS
 
+# Isolated integration preparation overlaps frozen sweeps; publication remains at a safe boundary.
+_integration_overlap = load(HERE, "replay_integration_overlap_scenarios")
+SCENARIOS += _integration_overlap.SCENARIOS
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])

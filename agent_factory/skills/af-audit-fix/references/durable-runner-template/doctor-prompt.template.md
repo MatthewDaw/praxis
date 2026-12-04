@@ -78,3 +78,10 @@ A FIXED entry carries a `praxis:` line, always. OK only if work landed since the
   fixture lanes at the same frozen SHA. Keep cheap gates first, memory bounds, registered coordinator/shard ownership and exact
   complete union; protect pending/live/unknown shard lanes from idle reaping. Shared setup or union batching never waives positive
   current-base characterization, critical per-family coverage, real production centralization or exhausted historical evidence.
+
+
+- A final sweep can accidentally serialize ready integration work if its controller waits for a publication boundary before
+  launching isolated preparation. Admit aggregate construction and exact-source gates after final/merge plus verified producer
+  readiness, while retaining frozen sweep windows and foreign holds. Acquire the five-minute owned hold only when the gated
+  aggregate reaches the real locked fix/no-window publication boundary; preserve owner pauses and landing-tip CAS. Unknown host
+  startup state retains transferred ownership even if the service client reported failure.

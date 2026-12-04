@@ -152,3 +152,11 @@ When `FLAG BROWSER_SERIAL` reports a large collected final suite on one worker, 
 independent exact-source lanes with the final-browser helper. Preserve gate order, memory admission, registered ownership and
 full listed identity union; a complete census is only input to the normal regression/positive checks. Protect coordinator-owned
 extra lanes from admission, idle reaping and resume until authoritative settlement. Never rerun an already valid full gate.
+
+
+If ready integration work waits behind a frozen sweep, separate its isolated aggregate preparation from publication. After
+final/merge and verified producer readiness, preparation and exact-source gates may launch while sweep windows remain active.
+Wait for the locked fix/no-live-window boundary only when the gated aggregate is actually ready to publish; acquire a short
+owned hold there, preserve foreign holds, and require the normal landing-tip CAS. The generic pure contracts are in
+`integration_core.py`; project-specific obligation/receipt validation remains in the adapter. A service client error permits
+ownership rollback only after authoritative inactive owner plus known empty owned-job census.
