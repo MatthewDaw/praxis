@@ -771,6 +771,9 @@ SCENARIOS += _integration_overlap.SCENARIOS
 _streamed_gates = load(HERE, "replay_streamed_gate_scenarios")
 SCENARIOS += _streamed_gates.SCENARIOS
 
+_lane_handoff = load(HERE, "replay_lane_handoff_scenarios")
+SCENARIOS += _lane_handoff.SCENARIOS
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])

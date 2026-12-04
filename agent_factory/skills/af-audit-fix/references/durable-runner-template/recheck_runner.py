@@ -38,6 +38,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import pipeline_core as core  # noqa: E402
 import sweep_gate  # noqa: E402
+import lane_handoff  # noqa: E402
 
 RECHECK_DEFAULTS = {
     "lanes": [1],                 # recheck stacks used for normal rechecks and every sweep
@@ -265,16 +266,22 @@ class Runner:
                     if not pending:
                         return
                     chunk = pending.pop(0)
+                stop_lane = False
                 try:
-                    with sweep_gate.window(self.p, tip, lane, chunk):
+                    with lane_handoff.idle_lane_lock(self.root, str(lane)), sweep_gate.window(self.p, tip, lane, chunk):
                         res = self.run_window(lane, tip, chunk)
+                except lane_handoff.LaneHandoffWaiting:
+                    res = {"verdicts": {}, "stalled": {c: "lane ownership changed before window start" for c in chunk}}
+                    stop_lane = True
                 except (OSError, ValueError, KeyError, TypeError) as exc:
-                    res = {"verdicts": {}, "stalled": {c: "frozen window proof unavailable: " + type(exc).__name__ for c in chunk}}
+                    res = {"verdicts": {}, "stalled": {c: "lane/window proof unavailable: " + type(exc).__name__ for c in chunk}}
                 with lock:
                     merged["verdicts"].update(res["verdicts"])
                     merged["stalled"].update(res["stalled"])
                     if on_window:
                         on_window(res)   # serialize ledger writes; other lanes may still check the frozen tip
+                if stop_lane:
+                    return
 
         lock = threading.Lock()
         threads = [threading.Thread(target=lane_loop, args=(lane,)) for lane in lanes]
@@ -282,6 +289,8 @@ class Runner:
             t.start()
         for t in threads:
             t.join()
+        for chunk in pending:
+            merged["stalled"].update({c: "all selected lanes became owned before window start" for c in chunk})
         return merged
 
     # ---- neighbors --------------------------------------------------------------------------------

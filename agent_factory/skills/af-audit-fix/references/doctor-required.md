@@ -168,3 +168,10 @@ landing, while all live windows prove independently pinned run config, served bu
 owner pause or insufficient gate/headroom/warming reserve keep admission held. Use normal isolated gates, locks/CAS and compiler
 floors; advance only the landing branch, retain frozen sweep evidence, and require a real pass on the next sweep. See
 [final-pass-and-close.md](final-pass-and-close.md).
+
+
+A ready inactive helper whose reservation was removed by resume can reacquire only its retained exact lane: use the actual
+nonblocking audit lane lock, then verify original owner marker, full source/readiness/required-ID proof, empty selected window,
+inactive audit worker/supervisor and (when unreserved) inactive stack. Preserve other owners and original absent-file history.
+Busy/unknown ownership is a typed wait75 retried read-only, not a model restart or permanent launch failure; foreign/unready
+ownership is refused. `lane_handoff.py` supplies the neutral fact/lock contract and the recheck runner shares that lock.

@@ -439,3 +439,28 @@ census or during long preparation. No new supervisor daemon is needed in the gen
 A failed or timed-out service client does not prove the host failed to start. `startup_rollback_safe(owner_state, own_jobs)`
 permits reversal of transferred reservations only for an exact inactive owner and a known empty owned-job census. Active or
 unknown state retains ownership for the ordinary serialized controller to observe.
+
+
+## Ready-helper lane handoff after resume (row 177)
+
+Resume may remove an inactive producer's campaign reservation after its exact source and required-family proofs are ready.
+That missing entry is not a permanent launch failure. `lane_handoff.ready_transfer(root, lane, old_lease, reservations,
+observe, new_unit=...)` takes the **same real** `shared/recheck-LANE.lock` used by audit windows, nonblocking, before source
+preparation or any lease/queue mutation. `observe()` runs only after that lock is owned. Supply canonical lane IDs and fresh
+facts from the registered source/readiness validator: clean verified SHA, all exact required IDs, ready inactive producer and
+empty owned gates, and the original retained owner marker. A crashed/unready producer, mismatched marker or foreign reservation
+is refused. Existing campaign-style ownership is accepted only with that exact retained marker.
+
+A missing reservation may be reacquired only with known empty selected audit window, authoritative inactive selected worker
+and supervisor, and an inactive selected stack. Other lanes may continue their frozen windows and retain reservations. Busy
+locks, active jobs or unknown census raise `LaneHandoffWaiting` (`exit_code=75`), a typed read-only wait: ordinary controller
+retry, no model launch, no budget charge and no permanent `launch-refused` marker. The generic recheck runner also acquires this
+lock before setup, so a window cannot start between the idle check and ownership transfer. If it loses that race, unstarted
+cases become stalls for a later sweep, never inferred verdicts.
+
+The helper returns a pure transfer plan preserving original lease fields/budgets, original reservation absence and all other
+owners. While the lane lock remains held, take the normal campaign/hotspot/queue locks, reread/CAS the exact old ownership and
+required rows, archive original queue/registry bytes, then commit the new exact owner/job-prefix lease, reservation and queue
+helper together before launching. Restore exact original bytes and file absence on a definite inactive/empty failed startup;
+active or unknown host startup retains ownership. Source worktree creation/preparation belongs after safe lane admission, not
+before. The generic kit adds this fact/lock seam without a project-specific launcher or daemon.

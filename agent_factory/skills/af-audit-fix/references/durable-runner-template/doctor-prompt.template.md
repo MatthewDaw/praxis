@@ -91,3 +91,9 @@ A FIXED entry carries a `praxis:` line, always. OK only if work landed since the
   explicit per-case streamed-gate opt-in: current handled failed run/build/round, matching final-pass handoff and candidate lease,
   every live window's pinned config/served build/clean detached source, no owner pause, and normal memory/tsc/locks/CAS. Keep
   the sweep source and verdicts untouched; a landed repair still requires next-sweep browser verification. Missing proof holds.
+
+
+- Resume can remove an inactive source-ready helper reservation before its integrator launches. Reacquire only the original
+  retained lane under the actual nonblocking audit lane lock, with fresh source/required-ID/owner proof and inactive selected
+  audit workers/stack and empty window. Preserve other owners. Busy or unknown state is typed wait75 with read-only retry,
+  not a permanent launch failure or permission to start another model; no worktree or registry changes precede safe admission.
