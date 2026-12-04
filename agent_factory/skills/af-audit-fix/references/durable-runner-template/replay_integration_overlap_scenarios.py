@@ -55,7 +55,7 @@ def sc_integration_publication_boundary_and_hold(e):
     core = e.mod("integration_core")
     args = {"census_known": True, "owner_unit": "integration.service", "expected_owner_unit": "integration.service",
             "owner_state": "active", "aggregate_sha": "a"*40, "aggregate_verified": True,
-            "expected_tip": "b"*40, "observed_tip": "b"*40, "owner_pause": False, "stamp": 1000}
+            "expected_tip": "b"*40, "observed_tip": "b"*40, "owner_pause": False, "stamp": 1000, "final_transition_closed": True}
     for final, windows in (({"phase": "sweep"}, {}), ({"phase": "fix"}, {"4": {"unit": "live"}}),
                            ({"phase": "fix"}, None), ({}, {})):
         check(core.publication_plan(final, windows, **args) == {"status": "waiting-boundary"}, "publication crossed frozen/unknown/live boundary")

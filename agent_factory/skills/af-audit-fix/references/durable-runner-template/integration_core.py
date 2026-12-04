@@ -12,13 +12,15 @@ import json
 import math
 import re
 import uuid
+from pathlib import Path
+import time
 
 
 def _sha(value):
     return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value) is not None
 
 
-def preparation_admission(items, producers, *, census_known, transition_ids=("final-gate", "merge-landing")):
+def preparation_admission(items, producers, *, census_known, early_snapshot=None, transition_ids=("final-gate", "merge-landing")):
     """Return blockers before isolated preparation, without waiting for a sweep.
 
     verified_source_sha/production_ready are authoritative receipt-validator
@@ -28,9 +30,10 @@ def preparation_admission(items, producers, *, census_known, transition_ids=("fi
     blockers = []
     if census_known is not True or not isinstance(items, dict) or not isinstance(producers, list) or not producers:
         return ["producer/transition census unknown"]
-    for key in transition_ids:
-        if not isinstance(items.get(key), dict) or items[key].get("status") != "done":
-            blockers.append("waiting final transition: " + key)
+    if not verified_early_snapshot(early_snapshot):
+        for key in transition_ids:
+            if not isinstance(items.get(key), dict) or items[key].get("status") != "done":
+                blockers.append("waiting final transition: " + key)
     required = set()
     for producer in producers:
         if not isinstance(producer, dict):
@@ -83,7 +86,7 @@ def publication_boundary_ready(final_state, windows, *, census_known):
 
 def publication_plan(final_state, windows, *, census_known, owner_unit, expected_owner_unit, owner_state,
                      aggregate_sha, aggregate_verified, expected_tip, observed_tip, owner_pause,
-                     current_hold_bytes=None, prior_receipt=None, stamp):
+                     current_hold_bytes=None, prior_receipt=None, final_transition_closed=None, stamp):
     """Plan a 300s owned hold only at the actual gated publication boundary.
 
     Caller holds final/landing/queue locks, supplies freshly observed facts, then
@@ -96,6 +99,8 @@ def publication_plan(final_state, windows, *, census_known, owner_unit, expected
             or not _sha(aggregate_sha) or aggregate_verified is not True
             or not _sha(expected_tip) or not _sha(observed_tip)):
         raise ValueError("publication identity/source/authorization unknown")
+    if final_transition_closed is not True:
+        return {"status": "waiting-full-final-closure"}
     if observed_tip != expected_tip:
         raise ValueError("landing tip changed; rebuild/re-gate aggregate before publication")
     if not publication_boundary_ready(final_state, windows, census_known=census_known):
@@ -127,3 +132,46 @@ def publication_plan(final_state, windows, *, census_known, owner_unit, expected
 def startup_rollback_safe(owner_state, own_jobs):
     """A failed client response cannot revoke active/unknown host ownership."""
     return owner_state == "inactive" and isinstance(own_jobs, list) and not own_jobs
+
+
+def verified_early_snapshot(facts):
+    """Only authoritative read_published_preparation outputs admit isolation."""
+    return (isinstance(facts, dict) and facts.get('validated') is True and _sha(facts.get('sha'))
+            and facts.get('verified_source_sha') == facts['sha'] and facts.get('parent_state') == 'active'
+            and facts.get('source_clean') is True and facts.get('published_ancestor') is True
+            and facts.get('cheap_tiers_passed') is True and facts.get('required_queue_bound') is True
+            and facts.get('registered_parent') is True and facts.get('publication_receipt_bound') is True
+            and facts.get('allows_publication') is False)
+
+
+def read_published_preparation(root, unit_state):
+    """Read-only adapter reuses configured early_audit's actual source validator.
+
+    No marker or model declaration alone is proof. The normal caller serializes
+    admission and revalidates producer readiness separately. No pipeline files,
+    live windows, queue rows or holds are changed here.
+    """
+    import early_audit as E
+    root = Path(root); cfg = E.config(root)
+    marker = root/'shared/early-audit-overlap.json'; data = E.validate(root, E.read(marker), source=True)
+    td = Path(data['turn_dir']).resolve(); items = E.read(root/cfg['campaign_dir']/'state.json')['items']
+    final = items.get('final-gate', {})
+    owned = {str(Path(turn['dir']).resolve()) for turn in final.get('turns', [])}
+    if final.get('gate_wait', {}).get('dir'): owned.add(str(Path(final['gate_wait']['dir']).resolve()))
+    if str(td) not in owned: raise ValueError('early final turn ownership unknown')
+    jobs = [E.read(path) for path in (td/'jobs').glob('*.json')]
+    jobs = [job for job in jobs if job.get('unit') == data['parent_unit'] and Path(job.get('turn_dir','')).resolve() == td]
+    if len(jobs) != 1 or unit_state(data['parent_unit']) != 'active': raise ValueError('early final parent inactive/unregistered/unknown')
+    row = E.obligation(root, data['sha'])
+    if row.get('sha') != data['sha'] or row.get('unit') != data['parent_unit'] or Path(row.get('helper_dir','')).resolve() != td:
+        raise ValueError('required early final queue source/owner differs')
+    receipt_path = td/'early-publication-receipt.json'; receipt = E.read(receipt_path); stamp = receipt.get('ts')
+    if (receipt.get('sha') != data['sha'] or receipt.get('pending_full_gate') is not True
+            or receipt.get('queue_id') != row['id'] or not _sha(receipt.get('old_landing')) or not _sha(receipt.get('old_debt_main'))
+            or not isinstance(stamp,(int,float)) or not math.isfinite(stamp) or not 0 < stamp <= time.time()+5
+            or stamp < data.get('created_ts',0) or not set(cfg['publication_locks']).issubset(receipt.get('locks',[]))):
+        raise ValueError('early source-bound locked publication receipt invalid')
+    return dict(validated=True,sha=data['sha'],verified_source_sha=data['sha'],parent_unit=data['parent_unit'],parent_state='active',
+                source_clean=True,published_ancestor=True,cheap_tiers_passed=True,required_queue_bound=True,registered_parent=True,
+                publication_receipt_bound=True,allows_publication=False,marker_sha256=hashlib.sha256(marker.read_bytes()).hexdigest(),
+                publication_receipt_sha256=hashlib.sha256(receipt_path.read_bytes()).hexdigest())
