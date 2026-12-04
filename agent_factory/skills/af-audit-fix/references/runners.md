@@ -81,7 +81,10 @@ the engine per role. Missing or unreadable file means Claude everywhere.
   sandbox_workspace_write.network_access=true -c approval_policy="never" --ephemeral --json -C <cwd>`,
   plus `--add-dir` for the turn's own directories, tool caches and EVERY `.git` directory
   (workspace-write otherwise makes `.git` read-only and nothing can commit; a worktree's `.git`
-  *file* must not be passed, it breaks the sandbox). A `--tools ""` turn (reviewer) runs
+  *file* must not be passed, it breaks the sandbox). Explicit extra worktrees in `ENGINE_ADD_DIRS` (colon-separated paths)
+  receive their actual `git rev-parse --git-common-dir` and `--git-dir` roots too, at any nesting depth, even when the runtime
+  cwd is not a repository and `AUDIT_WT` is unset. Only existing candidate directories with their own `.git` file/directory are
+  probed; plain extra directories do not discover unrelated parent Git metadata. A `--tools ""` turn (reviewer) runs
   `-s read-only`. The launcher's systemd unit keeps its `MemoryMax`/`RuntimeMaxSec`; the wrapper
   forwards SIGTERM to Codex.
 - **File-claim hooks.** A Claude `--settings` PreToolUse hook becomes a Codex PreToolUse hook on

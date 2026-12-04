@@ -750,6 +750,9 @@ SCENARIOS += _clean.SCENARIOS
 # Durable transfer of parked campaign families into required audit consolidation work.
 _handoff = load(HERE, "replay_campaign_handoff_scenarios")
 SCENARIOS += _handoff.SCENARIOS
+# Explicit extra worktrees need their own Git administrative writable roots.
+_engine_worktrees = load(HERE, "replay_engine_worktree_scenarios")
+SCENARIOS += _engine_worktrees.SCENARIOS
 
 
 def main() -> int:

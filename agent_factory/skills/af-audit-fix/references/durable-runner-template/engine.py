@@ -219,7 +219,11 @@ def add_dirs(cwd):
     for v in (env.get("ENGINE_ADD_DIRS") or "").split(":"):
         cand.append(v)
     gits = []
-    for base in {str(cwd), env.get("AUDIT_WT") or ""}:
+    # An explicitly writable worktree may be nested anywhere outside cwd/AUDIT_WT.
+    # Its gitlink is a file; grant the real common and per-worktree admin directories.
+    git_bases = {str(cwd), env.get("AUDIT_WT") or ""}
+    git_bases.update(str(d) for d in cand if d and Path(d).is_dir() and (Path(d) / ".git").exists())
+    for base in sorted(git_bases):
         if not base:
             continue
         r = subprocess.run(["git", "-C", base, "rev-parse", "--git-common-dir", "--git-dir"], capture_output=True, text=True)
