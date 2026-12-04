@@ -801,6 +801,10 @@ SCENARIOS += _contract_pair.SCENARIOS
 _supplements = load(HERE, "replay_consolidation_supplement_scenarios")
 SCENARIOS += _supplements.SCENARIOS
 
+_browser_content = load(HERE, "replay_browser_content_scenarios")
+SCENARIOS += _browser_content.SCENARIOS
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bindir", default=str(HERE))
