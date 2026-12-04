@@ -900,5 +900,9 @@ SCENARIOS += _recheck_source_bindings.SCENARIOS
 _response_drain=load(HERE,'replay_response_drain_scenarios')
 SCENARIOS += _response_drain.SCENARIOS
 
+
+_recheck_stall_budget=load(HERE,'replay_recheck_stall_budget_scenarios')
+SCENARIOS += _recheck_stall_budget.SCENARIOS
+
 if __name__ == "__main__":
     raise SystemExit(main())
