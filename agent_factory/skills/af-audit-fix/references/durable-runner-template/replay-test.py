@@ -907,5 +907,8 @@ SCENARIOS += _recheck_stall_budget.SCENARIOS
 _readonly_worker_argv=load(HERE,'replay_readonly_worker_argv_scenarios')
 SCENARIOS += _readonly_worker_argv.SCENARIOS
 
+_corrected_batch_hold=load(HERE,'replay_corrected_batch_hold_scenarios')
+SCENARIOS += _corrected_batch_hold.SCENARIOS
+
 if __name__ == "__main__":
     raise SystemExit(main())
