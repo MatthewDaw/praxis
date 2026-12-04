@@ -15,7 +15,7 @@ touched. pass -> repaired (a no-change or triage case closes as passed); fail ->
 regression lease (pipeline_core: a missing lease is always queued).
 Final pass in rounds: a sweep on a FROZEN tip over every lane (extra_lanes only here), windows of window.min-max
 checks; each healthy completed window publishes to pipeline_core.record_verdict while other windows continue.
-Passes carry to later builds; configured streaming prepares repairs during the sweep while landing stays held.
+Passes carry to later builds; configured streaming prepares repairs during the sweep. A separate opt-in admits only exact failed-case gates beside independently pinned live windows.
 Without streaming, failures release together at sweep end. Only open cases and affected neighbors are rechecked.
 Every check: stall skip after stall_skip_s with no progress (rerun next sweep, never counted); a stack that fails its
 health check before or after a window turns that window's failures into stalls (a broken stack is infrastructure,
@@ -37,6 +37,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import pipeline_core as core  # noqa: E402
+import sweep_gate  # noqa: E402
 
 RECHECK_DEFAULTS = {
     "lanes": [1],                 # recheck stacks used for normal rechecks and every sweep
@@ -197,6 +198,9 @@ class Runner:
             env = {**os.environ, "AUDIT_CHECKS_FILE": str(checks), "AUDIT_VERDICTS_DIR": str(verdicts),
                    "AUDIT_PROGRESS_DIR": str(progress), "AUDIT_LANE": str(lane), "AUDIT_TIP": tip,
                    "AUDIT_ORIGIN": self.origin(lane)}
+            if sweep_gate.enabled(self.p) and self.p.final().get("phase") == "sweep":
+                config = sweep_gate.ensure_inputs(self.p, self.p.final())
+                env.update(AUDIT_RUN_CONFIG=str(config), AUDIT_RECHECK_RUN=self.p.final()["run"])
             proc = subprocess.Popen(self.cfg["checker_cmd"], env=env, cwd=self.root, start_new_session=True,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             last = core.now()
@@ -261,7 +265,11 @@ class Runner:
                     if not pending:
                         return
                     chunk = pending.pop(0)
-                res = self.run_window(lane, tip, chunk)
+                try:
+                    with sweep_gate.window(self.p, tip, lane, chunk):
+                        res = self.run_window(lane, tip, chunk)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    res = {"verdicts": {}, "stalled": {c: "frozen window proof unavailable: " + type(exc).__name__ for c in chunk}}
                 with lock:
                     merged["verdicts"].update(res["verdicts"])
                     merged["stalled"].update(res["stalled"])
@@ -383,6 +391,8 @@ class Runner:
         fr = self.p.rounds_advance(tip, touched, self.original())
         if fr.get("phase") != "sweep":
             return {"phase": fr.get("phase"), "why": self.p.fix_wait()}
+        if sweep_gate.enabled(self.p):
+            sweep_gate.ensure_inputs(self.p, fr)
         left = self.p.sweep_left(fr)
         lanes = self.sweep_lanes()
         neighbors = set(fr.get("run_neighbors") or [])

@@ -38,6 +38,7 @@ import re
 import sys
 import subprocess
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -62,7 +63,7 @@ DEFAULTS = {
     "stall_skip_s": 360,               # a sweep check with no progress this long is skipped for this sweep
     "window": {"min": 6, "max": 20},
     "neighbors_per_unit": 1,
-    "stream_sweep_failures": False,    # opt in: prepare repairs during a frozen sweep; landing remains held
+    "stream_sweep_failures": False,    # opt in: prepare repairs during a frozen sweep; separate gate opt-in requires pinned proof
     "speed_targets": {},               # {route regex: seconds}: the owner's per-page content-ready targets ({} = none)
     "verify_timing": {"margin": 0.75, "loads": 3},   # a verify-first timing passes at <= margin * target over >= loads
     # Clean repair (clean_repair.py): consolidation credit for the size limit, the hotspot trigger's thresholds.
@@ -306,9 +307,12 @@ class Pipeline:
         return rj(self.recheck_file, {"cases": {}})
 
     def set_recheck(self, case: str, **fields) -> None:
-        st = self.recheck()
-        st["cases"].setdefault(case, {}).update(fields)
-        wj(self.recheck_file, st)
+        self.sh.mkdir(parents=True, exist_ok=True)
+        with (self.sh / "recheck-state.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            st = self.recheck()
+            st["cases"].setdefault(case, {}).update(fields)
+            wj(self.recheck_file, st)
 
     def final(self) -> dict:
         return rj(self.final_file, {})
@@ -879,7 +883,8 @@ class Pipeline:
         for unit in sorted(touched_units):
             pool = [s for s in touched_units[unit] if original_verdicts.get(s) == "passed" and s not in exclude and s not in neighbors]
             neighbors += pool[: self.cfg["neighbors_per_unit"]]
-        fr.update(phase="sweep", round=int(fr.get("round") or 0) + 1, tip=tip, frozen_ts=now(), run_cases=cases,
+        fr.update(phase="sweep", round=int(fr.get("round") or 0) + 1, tip=tip, frozen_ts=now(),
+                  run=f"final-{tip[:12]}-{uuid.uuid4().hex[:12]}", run_cases=cases,
                   run_neighbors=neighbors, progress={})
         wj(self.final_file, fr)
         return fr
@@ -888,7 +893,7 @@ class Pipeline:
         """One sweep verdict. A pass is carried to every later build; a failure on a later build supersedes an older pass.
         result: the failing check's result (role, viewport, route, steps, expected), the next writer's handoff."""
         fr = self.final()
-        fr.setdefault("cases", {})[case] = {"verdict": verdict, "build": tip, "round": fr.get("round"), "ts": now()}
+        fr.setdefault("cases", {})[case] = {"verdict": verdict, "build": tip, "run": fr.get("run"), "round": fr.get("round"), "ts": now()}
         fr.setdefault("progress", {})[case] = now()
         if verdict == "passed":
             fr.setdefault("passed", {})[case] = {"build": tip, "round": fr.get("round")}
@@ -918,6 +923,9 @@ class Pipeline:
             self._unstall(fr, case)
             wj(self.final_file, fr)
             self.final_failed(case, f"final-pass sweep {fr.get('round')} on {tip[:12]} failed", result)
+            fr = self.final()
+            fr["cases"][case]["handled_ts"] = now()
+            wj(self.final_file, fr)
             return
         self.note_stall(fr, case, f"{verdict} verdict")
         wj(self.final_file, fr)
@@ -967,8 +975,10 @@ class Pipeline:
 
     def final_failed(self, case: str, note: str, result: dict | None = None) -> str:
         """A sweep failure is held unless configured streaming permits preparation on the frozen tip.
-        Owner pauses always hold it. Attempts remain intact; landing gates stay closed throughout the sweep."""
+        Owner pauses always hold it. Attempts remain intact; sweep_gate.py separately admits only proven independently pinned failures."""
         fr = self.final()
+        if self.recheck()["cases"].get(case, {}).get("landed_ts", 0) > float(fr.get("frozen_ts") or float("inf")):
+            return "awaiting-next-sweep"
         if fr.get("phase") == "sweep" and not self.stream_sweep_failures_on():
             held = rj(self.held_file, {})
             held[case] = {"note": note, "ts": now(), "tip": fr.get("tip"), **({"result": result} if result else {})}
@@ -1028,9 +1038,12 @@ class Pipeline:
             self.set_recheck(case, state="requeued", note=note, reopened_from=None)   # a repair follows: a later pass is "repaired"
         self.save_lease(case, lease)
         hand = self.handoff(case)
+        fr = self.final()
+        if fr.get("run"):
+            hand.update(final_pass=True, build=fr.get("tip"), run=fr["run"])
         if result:
             hand.setdefault("original_failure", hand.get("case"))
-            hand["case"] = {"case_id": case, "result": result}
+            hand["case"] = {"case_id": case, "result": {**result, **({"status": "failed"} if fr.get("run") else {})}}
         hand["note"] = note + (" THE FAILURE REPRODUCES ON THE TIP: a product change is required." if reproduces else "") + (
             " SUSPECTED REGRESSION: this check passed before; find which landed repair in its unit broke it." if fresh else "")
         wj(self.handoffs / f"{case}.json", hand)

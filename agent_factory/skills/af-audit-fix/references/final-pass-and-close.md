@@ -8,8 +8,8 @@ owner question, and nothing is live. Code: `pipeline_core.py` (`start_sweep`, `r
 
 | What went wrong | What we do now |
 |---|---|
-| The final pass found failures but nothing repaired them; the owner wanted "all final issues resolved as they are discovered" | Rounds: freeze a sweep tip; configured streaming publishes healthy-window failures to writers while the other windows continue; landing waits for the fix phase; next sweep covers open cases only |
-| A failure found mid-sweep started a repair that changed the tip under the sweep | The gate preserves the frozen tip, including direct and explicit once requests; streaming writers may prepare fixes, with owner/stack/disk pauses and memory admission enforced |
+| The final pass found failures but nothing repaired them; the owner wanted "all final issues resolved as they are discovered" | Rounds: freeze a sweep tip; configured streaming publishes healthy-window failures to writers while the other windows continue; landing waits for the fix phase unless separately enabled exact-case pinned-window proof admits it; next sweep covers open cases only |
+| A failure found mid-sweep started a repair that changed the tip under the sweep | Default gates hold; opt-in verified failed-case gates may advance only the separate landing branch while immutable sweep inputs remain frozen, with owner/stack/disk pauses and memory admission enforced |
 | Releasing failures one at a time serialized the writers (owner: "wait for 6 failures") | With stream_sweep_failures enabled, release newly confirmed healthy-window failures immediately; disabled streaming retains batch release at sweep end |
 | Every landing restarted the pass from zero | A sweep freezes one tip; passes carry to later builds unless a later build failed the case (the pass is then superseded) |
 | All neighbors were re-run every sweep | One neighbor per unit touched by a repair that landed since the previous sweep froze |
@@ -23,8 +23,9 @@ owner question, and nothing is live. Code: `pipeline_core.py` (`start_sweep`, `r
 `pipeline.json` sets `stream_sweep_failures: true` in the example configuration. The code default remains false for
 older integrations that require held batches. Enabled streaming applies only to an active rounds sweep without an owner
 pause. `Runner.run_windows` records each completed healthy window before waiting for the remaining windows; broken-stack
-failures remain infrastructure stalls. Writers may prepare candidates, but `landing_gate.py` refuses both direct landing
-and explicit `land --once CASE` requests until the sweep ends, so every browser check sees the same frozen tip.
+failures remain infrastructure stalls. Writers may prepare candidates. By default, `landing_gate.py` refuses both direct landing and explicit `land --once CASE`
+requests until the sweep ends. The separate opt-in below permits only verified failures beside independently frozen inputs;
+every browser check still sees the same sweep source.
 
 Extra recheck stacks start only after admission subtracts every warming-stack projection from current available memory.
 `recheck.json` configures `extra_lane_stack_mb` (3000) and `extra_lane_warmup_s` (900). The runner records each admitted extra
@@ -35,6 +36,31 @@ nor extra stacks. Existing owner, stack and disk holds remain binding.
 The generic template already carries passed cases across tips and does not consume an automatic resample-carried marker.
 No additional resampling switch is needed to enforce the default-zero invariant here. A site-specific driver may opt into
 carried-pass resampling explicitly; affected adjacent neighbors still use `neighbors_per_unit` and touched-unit evidence.
+
+## Verified repair gates beside an independently frozen sweep (row 176)
+
+Enable only by explicitly writing `shared/stream-sweep-gates.json` with `{"enabled": true}`. Missing or malformed opt-in/proof
+keeps gates held. This is per-case admission, never a general permission to land during a sweep. `sweep_gate.admission` requires
+a handled failed verdict from the current frozen run/round/build and selected case universe, matching failed handoff run/build,
+a final-pass candidate lease, and no landing for that case since freeze. An empty or malformed deliberate-pause file still holds.
+
+The generic runner gives each sweep a unique run ID and writes an immutable `shared/frozen-sweeps/RUN/config.json` containing
+its build/run/round. It passes that exact path as `AUDIT_RUN_CONFIG`, the run as `AUDIT_RECHECK_RUN` and frozen source as
+`AUDIT_TIP` to the checker adapter. The adapter must honor these inputs rather than resolve the moving landing branch. A locked
+window registry and per-lane live locks cover setup and execution. Before gate admission, every declared window must match the
+run config, its lane `state/build` receipt and a clean detached target HEAD at the frozen SHA; at least one window must be
+actually live. Unknown, attached, dirty, moved, missing or aliased landing/sweep sources hold the gate.
+
+Normal gate slots filter individual candidates by that proof; direct and explicit once paths recheck it. All ordinary static,
+regression, typecheck, review, isolated worktrees, landing locks/CAS and slot limits remain in force. Admission also requires the
+gate's existing check memory plus configurable `stream_sweep_headroom_mb` (2000) and every warming-stack reserve; ordinary
+memory and compiler-slot floors remain unchanged. The short recheck-state read/modify/write uses one shared lock for both gate
+publication and sweep harvesting, so a landing cannot erase another case's verdict.
+
+A gated repair advances only the ordinary landing branch and is recorded as `landed`, awaiting the **next** sweep. It does not
+change this sweep's tip, config, pins, live windows, failed verdict or passed set. Admission records original run/source/window
+facts in `stream-sweep-gate-admissions.jsonl` and the normal gate decision. A repeated old failure cannot requeue an already
+landed repair. The following sweep uses the newer landing tip and must actually browser-verify the case before it can pass.
 
 ## Debt ratchets at the close (clean repair)
 

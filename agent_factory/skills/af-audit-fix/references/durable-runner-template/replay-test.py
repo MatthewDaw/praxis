@@ -768,6 +768,9 @@ SCENARIOS += _final_browser.SCENARIOS
 _integration_overlap = load(HERE, "replay_integration_overlap_scenarios")
 SCENARIOS += _integration_overlap.SCENARIOS
 
+_streamed_gates = load(HERE, "replay_streamed_gate_scenarios")
+SCENARIOS += _streamed_gates.SCENARIOS
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])

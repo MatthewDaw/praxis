@@ -48,6 +48,7 @@ sys.path.insert(0, str(HERE))
 import pipeline_core as core  # noqa: E402
 import clean_repair  # noqa: E402
 import debt_guard  # noqa: E402
+import sweep_gate  # noqa: E402
 
 GATE_DEFAULTS = {
     "repo": "repo.git",                    # git repository (bare or not) holding both branches, relative to root
@@ -71,6 +72,7 @@ GATE_DEFAULTS = {
     "owner_rules": "owner-rules.md",             # relative to root
     "slots": 2,
     "extra_slot_min_mem_mb": 9000,          # slot 2+ starts a case only with this much MemAvailable
+    "stream_sweep_headroom_mb": 2000,     # additional host floor for opt-in frozen-sweep gate admission
     "check_mem_mb": 3000,                   # MemAvailable a check needs before it starts (bounded wait, then infra)
     "mem_wait_s": 600,
     "slot_yield_s": 45,                     # slot 2+ leaves new work to an idle slot 1 this long (or slot 1 starves)
@@ -445,9 +447,12 @@ class Gate:
     # ---- running checks ---------------------------------------------------------------------------
     def wait_mem(self, need_mb: int) -> bool:
         t = core.now()
-        while mem_available_mb() < need_mb and core.now() - t < self.cfg["mem_wait_s"]:
+        def enough():
+            reserve = self.p.warming_recheck_reserve_mb()
+            return reserve is not None and mem_available_mb() >= need_mb + reserve
+        while not enough() and core.now() - t < self.cfg["mem_wait_s"]:
             time.sleep(5)
-        return mem_available_mb() >= need_mb
+        return enough()
 
     def run_check(self, pkg: dict, cmd: str, timeout: int | None = None) -> tuple[int, str]:
         """One check in its owning package directory (row 72). rc 124 on timeout; raises Infra when the host never had
@@ -922,9 +927,17 @@ class Gate:
                              f"(infrastructure, not charged): {why[:160]}\n")
         return "infra-parked"
 
+    def stream_sweep_admission(self, case):
+        return sweep_gate.admission(self.p, case, mem_mb=mem_available_mb(), gate_mb=self.cfg["check_mem_mb"],
+                                    headroom_mb=self.cfg["stream_sweep_headroom_mb"], landing_tree=self.wt)
+
     def land_one(self, case: str) -> str:
-        if self.p.final().get("phase") == "sweep":
-            return "sweep-held"   # streamed writers prepare candidates; even explicit land requests preserve the frozen tip
+        allowed, why, sweep_admission = self.stream_sweep_admission(case)
+        if not allowed:
+            return "pause-held" if self.p.pause_file.exists() else "sweep-held"
+        if sweep_admission:
+            core.append_jsonl(self.sh / "stream-sweep-gate-admissions.jsonl",
+                              {"ts": core.now(), "case": case, "slot": self.slot, **sweep_admission})
         self.t0.setdefault(case, core.now())
         cand = core.rj(self.p.candidates / f"{case}.json", None)
         if not isinstance(cand, dict):
@@ -939,7 +952,7 @@ class Gate:
             self.p.save_lease(case, lease)
             return self.decide(case, "requeued", ["candidate commit not found on the work branch"], cand, {})
         cand["sha"] = sha
-        facts: dict = {}
+        facts: dict = {"stream_sweep_admission": sweep_admission} if sweep_admission else {}
         reasons = self.static_reasons(case, cand, hand, sha, facts)
         status = "ok"
         if reasons and reasons[0].startswith("hotspot-paused"):
@@ -1148,12 +1161,15 @@ class Gate:
         with self.lock("gate-claim.lock"):
             others = [r for n in range(1, int(self.cfg["slots"]) + 1) if n != self.slot for r in [self.slot_record(n)] if r]
             if self.slot > 1:
-                if mem_available_mb() < int(self.cfg["extra_slot_min_mem_mb"]):
+                reserve = self.p.warming_recheck_reserve_mb()
+                if reserve is None or mem_available_mb() < int(self.cfg["extra_slot_min_mem_mb"]) + reserve:
                     return None
                 one = self.slot_record(1)
                 if one and one.get("case") is None and core.now() - float(one.get("idle_since") or 0) < self.cfg["slot_yield_s"]:
                     return None   # an idle slot 1 takes new work first (slot 1 once starved 35 min behind slot 2)
             for path in sorted(self.p.candidates.glob("*.json"), key=lambda q: q.stat().st_mtime):
+                if not self.stream_sweep_admission(path.stem)[0]:
+                    continue
                 cand = core.rj(path, {})
                 if float(cand.get("next_gate_at") or 0) > core.now():
                     continue
@@ -1181,10 +1197,12 @@ class Gate:
             t0 = core.now()
             try:
                 while not self.stop and core.now() - t0 < self.cfg["loop_s"]:
-                    if (self.sh / "disk-paused").exists() or self.p.final().get("phase") == "sweep":
-                        break   # a sweep freezes the tip: no landing until its fix phase
+                    if (self.sh / "disk-paused").exists() or self.p.pause_file.exists():
+                        break
                     case = once if once and handled == 0 else (None if once else self.claim())
                     if not case:
+                        break
+                    if not self.stream_sweep_admission(case)[0]:
                         break
                     if once:
                         self.write_slot(case, [])

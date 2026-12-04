@@ -85,3 +85,9 @@ A FIXED entry carries a `praxis:` line, always. OK only if work landed since the
   readiness, while retaining frozen sweep windows and foreign holds. Acquire the five-minute owned hold only when the gated
   aggregate reaches the real locked fix/no-window publication boundary; preserve owner pauses and landing-tip CAS. Unknown host
   startup state retains transferred ownership even if the service client reported failure.
+
+
+- Independent frozen sweep inputs can permit gated repairs before the sweep ends. Measure the gate backlog, then use only the
+  explicit per-case streamed-gate opt-in: current handled failed run/build/round, matching final-pass handoff and candidate lease,
+  every live window's pinned config/served build/clean detached source, no owner pause, and normal memory/tsc/locks/CAS. Keep
+  the sweep source and verdicts untouched; a landed repair still requires next-sweep browser verification. Missing proof holds.

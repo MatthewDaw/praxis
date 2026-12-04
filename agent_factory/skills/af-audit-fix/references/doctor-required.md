@@ -160,3 +160,11 @@ Wait for the locked fix/no-live-window boundary only when the gated aggregate is
 owned hold there, preserve foreign holds, and require the normal landing-tip CAS. The generic pure contracts are in
 `integration_core.py`; project-specific obligation/receipt validation remains in the adapter. A service client error permits
 ownership rollback only after authoritative inactive owner plus known empty owned-job census.
+
+
+When frozen-sweep preparation is producing a gate backlog, consider the separate explicit `stream-sweep-gates.json` opt-in.
+Admit only a current-round handled failure with matching failed handoff/build/run, final-pass candidate lease and no later
+landing, while all live windows prove independently pinned run config, served build and clean detached source. Unknown facts,
+owner pause or insufficient gate/headroom/warming reserve keep admission held. Use normal isolated gates, locks/CAS and compiler
+floors; advance only the landing branch, retain frozen sweep evidence, and require a real pass on the next sweep. See
+[final-pass-and-close.md](final-pass-and-close.md).
