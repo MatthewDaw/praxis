@@ -11,6 +11,28 @@ def ready(root,run,ret,*,source_validator,aggregate_validator,gate_census,unit_s
   validate(root,run,ret,source_validator=source_validator,aggregate_validator=aggregate_validator,gate_census=gate_census,unit_state=unit_state);return True
  except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):return False
 
+def successor_reservations(root,run,reservations,owners,aggregate_sha,integrator_unit=None,require_registered_successor=True):
+ """Validate a sealed subordinate collector without retiring its successor ownership."""
+ successors={}
+ registry_path=Path(root)/'shared/final-browser-leases.json'
+ registered=F.read(registry_path).get('lanes',{}) if registry_path.exists() else {}
+ F.need(isinstance(registered,dict),'full collector registry malformed')
+ for lane in owners:
+  entry=reservations.get(lane,{})
+  if require_registered_successor and lane in registered:F.need('corrected_full_successor' in entry,'registered pending full successor reservation missing')
+  if 'corrected_full_successor' not in entry:continue
+  proof=entry['corrected_full_successor']
+  F.need(isinstance(proof,dict) and Path(proof.get('integration_run','')).resolve()==run,'successor integration identity differs')
+  try:
+   import corrected_prepublication as P
+  except ImportError as exc:raise ValueError('successor validator unavailable') from exc
+  replacement=P.successor(root,lane,entry)
+  F.need(isinstance(replacement,dict) and replacement.get('corrected_full_successor')==proof,'sealed successor reservation differs')
+  F.need(replacement.get('recovery_unit')==proof.get('unit') and replacement['recovery_unit'] not in set(owners.values())|{integrator_unit},'successor unit identity differs')
+  F.git(root,'merge-base','--is-ancestor',proof['sha'],aggregate_sha)
+  successors[lane]=replacement
+ return successors
+
 def validate(root,run,ret,*,source_validator,aggregate_validator,gate_census,unit_state=None):
  root=Path(root).resolve();run=Path(run).resolve();cfg=F.configuration(root);state=unit_state or F.modules(root)[0].unit_state
  F.need(callable(source_validator) and callable(aggregate_validator) and callable(gate_census),'normal machine validators and authoritative gate census required')
@@ -43,14 +65,15 @@ def validate(root,run,ret,*,source_validator,aggregate_validator,gate_census,uni
  F.need(set(ret['retired_lanes'])==set(owners) and len(ret['retired_lanes'])==len(owners),'all and only approved source lanes must retire')
  F.need(set(ret['required_ids'])==ids and len(ret['required_ids'])==len(ids),'area retirement cannot close global or omit source obligations')
  leases=F.read(root/'shared/recovery-leases.json');reservations=F.read(root/'shared/lane-reservations.json')['lanes']
+ successors=successor_reservations(root,run,reservations,owners,d['aggregate_sha'],manifest['unit'],require_registered_successor=required_final.get('status') in ('queued','running'))
  complete=F.read(run/'finish-exit.json') if (run/'finish-exit.json').exists() else None
  if complete:
   receipt=F.read(run/'retirement-result.json');F.need(complete.get('rc')==0 and receipt.get('aggregate_sha')==d['aggregate_sha'] and set(receipt.get('retired_lanes',[]))==set(owners),'completed retirement receipt differs')
   rows=F.queue(root)
   F.need(all(rows.get(i,{}).get('required') is True and rows[i].get('status')=='done' and rows[i].get('landed_sha')==d['aggregate_sha'] and rows[i].get('evidence') for i in ids),'area completion rows differ')
-  F.need(all(l not in leases and l not in reservations for l in owners),'completed source lane still reserved')
+  F.need(all(l not in leases and (l not in reservations or l in successors and reservations[l]==successors[l]) for l in owners),'completed source lane still reserved or successor changed')
  else:
   for lane,owner in owners.items():
    F.need(lane in leases and lane in reservations,'source lane ownership missing')
    allowed={owner,manifest['unit']};F.need(leases[lane].get('unit') in allowed and reservations[lane].get('recovery_unit') in allowed,'foreign source lane ownership')
- return {'aggregate_sha':d['aggregate_sha'],'retired_lanes':sorted(owners),'required_ids':sorted(ids),'global_final_id':required_final['id'],'global_final_status':required_final['status'],'global_final_closed':False}
+ return {'aggregate_sha':d['aggregate_sha'],'retired_lanes':sorted(owners),'required_ids':sorted(ids),'global_final_id':required_final['id'],'global_final_status':required_final['status'],'global_final_closed':False,'successor_reservations':successors}
