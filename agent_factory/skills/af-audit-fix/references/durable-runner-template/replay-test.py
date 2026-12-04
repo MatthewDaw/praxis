@@ -826,6 +826,16 @@ SCENARIOS += _failed_final.SCENARIOS
 _heavy_check=load(HERE, 'replay_heavy_check_scenarios')
 SCENARIOS += _heavy_check.SCENARIOS
 
+_browser_env=load(HERE,'replay_browser_env_scenarios')
+SCENARIOS += _browser_env.SCENARIOS
+_recheck_capacity=load(HERE,'replay_recheck_capacity_scenarios')
+SCENARIOS += _recheck_capacity.SCENARIOS
+_sweep_boundary=load(HERE,'replay_sweep_boundary_scenarios')
+SCENARIOS += _sweep_boundary.SCENARIOS
+
+_reload=load(HERE,'replay_coordinator_reload_scenarios')
+SCENARIOS += _reload.SCENARIOS
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bindir", default=str(HERE))

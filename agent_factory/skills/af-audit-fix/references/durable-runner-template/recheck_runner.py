@@ -39,9 +39,12 @@ sys.path.insert(0, str(HERE))
 import pipeline_core as core  # noqa: E402
 import sweep_gate  # noqa: E402
 import lane_handoff  # noqa: E402
+import recheck_capacity, sweep_boundary  # noqa: E402
 
 RECHECK_DEFAULTS = {
     "lanes": [1],                 # recheck stacks used for normal rechecks and every sweep
+    "max_actual_auditors": 4,     # configured alternatives never create a fifth actual audit
+    "boundary_census_cmd": [],    # authoritative inactive models/claims/controllers proof for an owner partial slice
     "extra_lanes": [],            # repurposed audit lanes: final-pass sweeps only, and only with memory to spare
     "extra_lane_min_mem_mb": 9000,
     "extra_lane_stack_mb": 3000,   # projected cost until an extra stack is healthy
@@ -194,6 +197,9 @@ class Runner:
         t_window = core.now()
         mem = MemWatch(int(self.cfg["mem_floor_mb"]), float(self.cfg["mem_sustain_s"]), self.mem_sample)
         while todo and core.now() - t_window < self.cfg["window_timeout_s"]:
+            if sweep_boundary.held(self.root,lane=lane,build=tip):
+                out['deferred']={c:'owner after-current-turn publication boundary' for c in todo}
+                break  # no new subprocess; current checker has already naturally exited
             checks = work / f"checks-{int(core.now() * 1000)}.json"
             core.wj(checks, [self.check_item(c, tip, lane, verdicts, progress) for c in todo])
             env = {**os.environ, "AUDIT_CHECKS_FILE": str(checks), "AUDIT_VERDICTS_DIR": str(verdicts),
@@ -252,7 +258,9 @@ class Runner:
         free = [ln for ln in lanes if self.p.lane_reserved(ln) is None]   # a reserved lane is never given a window (row 124)
         if not free:
             return {"verdicts": {}, "stalled": {c: "every recheck lane is reserved by another owner" for c in cases}}
-        lanes = free[: max(1, -(-len(cases) // int(w["min"])))]
+        limit=int(self.cfg["max_actual_auditors"])
+        if limit!=4:raise ValueError("four-auditor bound required")
+        lanes = free[: min(limit,max(1, -(-len(cases) // int(w["min"]))))]
         for lane in lanes:
             if lane in self.cfg["extra_lanes"]:
                 self.p.mark_recheck_warmup(lane, int(self.cfg["extra_lane_stack_mb"]), float(self.cfg["extra_lane_warmup_s"]))
@@ -262,14 +270,18 @@ class Runner:
 
         def lane_loop(lane):
             while True:
+                if sweep_boundary.held(self.root,lane=lane,build=tip):return
                 with lock:
                     if not pending:
                         return
                     chunk = pending.pop(0)
                 stop_lane = False
                 try:
-                    with lane_handoff.idle_lane_lock(self.root, str(lane)), sweep_gate.window(self.p, tip, lane, chunk):
-                        res = self.run_window(lane, tip, chunk)
+                    declared=list(dict.fromkeys(self.cfg['lanes']+self.cfg['extra_lanes']))
+                    with recheck_capacity.claim(self.root/'shared',lane,declared,limit=4) as capacity:
+                        if not capacity.ok:raise lane_handoff.LaneHandoffWaiting(capacity.why)
+                        with sweep_gate.window(self.p, tip, lane, chunk):
+                            res = self.run_window(lane, tip, chunk)
                 except lane_handoff.LaneHandoffWaiting:
                     res = {"verdicts": {}, "stalled": {c: "lane ownership changed before window start" for c in chunk}}
                     stop_lane = True
@@ -278,6 +290,7 @@ class Runner:
                 with lock:
                     merged["verdicts"].update(res["verdicts"])
                     merged["stalled"].update(res["stalled"])
+                    if res.get('deferred'):merged.setdefault('deferred',{}).update(res['deferred'])
                     if on_window:
                         on_window(res)   # serialize ledger writes; other lanes may still check the frozen tip
                 if stop_lane:
@@ -290,8 +303,28 @@ class Runner:
         for t in threads:
             t.join()
         for chunk in pending:
-            merged["stalled"].update({c: "all selected lanes became owned before window start" for c in chunk})
+            target=merged.setdefault('deferred',{}) if sweep_boundary.held(self.root,build=tip) else merged['stalled']
+            target.update({c: "owner publication boundary" if sweep_boundary.held(self.root,build=tip) else "all selected lanes became owned before window start" for c in chunk})
         return merged
+
+    def close_publication_boundary(self):
+        req=sweep_boundary.request(self.root)
+        if not req:return False
+        command=self.cfg.get('boundary_census_cmd')
+        if not command:return False  # never infer external model/claim completion
+        result=subprocess.run(command,cwd=self.root,capture_output=True,text=True,timeout=30)
+        if result.returncode:return False
+        census=json.loads(result.stdout)
+        import fcntl
+        with (self.sh/'final.lock').open('a') as handle:
+            fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            req=sweep_boundary.request(self.root)
+            if not req:return False
+            updated,event=sweep_boundary.transition(self.p.final(),req,census=census,stamp=core.now())
+            directory=self.sh/'publication-slices';directory.mkdir(exist_ok=True)
+            core.wj(directory/(str(time.time_ns())+'.json'),event)
+            core.wj(self.p.final_file,updated)
+        return True
 
     # ---- neighbors --------------------------------------------------------------------------------
     def touched_units(self, cases: list[str]) -> dict:
@@ -411,6 +444,7 @@ class Runner:
                     evidence = {**(evidence or {}), "regression_of": sorted(touched)}
                 self.p.record_verdict(case, verdict, fr["tip"], evidence if verdict == "failed" else None)
         res = self.run_windows(fr["tip"], left, lanes, on_window=record_window)
+        self.close_publication_boundary()
         if res["stalled"]:
             fr = self.p.final()
             for case, why in res["stalled"].items():

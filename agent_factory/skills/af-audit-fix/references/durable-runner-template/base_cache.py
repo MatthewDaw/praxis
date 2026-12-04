@@ -147,7 +147,11 @@ def run_playwright(tree, specs, lane, log, item, prepare=True):
         if r.returncode != 0:
             log(f"base-cache: lane {lane} up for the base failed: {(r.stderr or r.stdout)[-300:]}")
             return None
-    envtxt = subprocess.run(["bash", str(C / "lane.sh"), "env", str(lane)], capture_output=True, text=True, timeout=60, env=env).stdout
+    admission = subprocess.run(["bash", str(C / "lane.sh"), "env", str(lane)], capture_output=True, text=True, timeout=60, env=env)
+    if admission.returncode != 0 or not admission.stdout.strip():
+        log(f"base-cache: lane {lane} environment admission failed (rc={admission.returncode}); no browser launched")
+        return None
+    envtxt = admission.stdout
     run_id = f"basecache-{int(time.time())}-{uuid.uuid4().hex[:8]}"
     rep = Path(tree) / PROJ / PW / "results" / run_id / "report.json"
     cmd = f'{envtxt}\ncd {shlex.quote(str(Path(tree) / PROJ))} && export {RUN_ENV}={run_id} && exec node_modules/.bin/playwright test --config {PW}/playwright.config.ts ' + shlex.join(specs)

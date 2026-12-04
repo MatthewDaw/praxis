@@ -40,6 +40,7 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
+import sweep_boundary
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clean_repair  # noqa: E402
@@ -887,6 +888,10 @@ class Pipeline:
     # ---- final pass in rounds --------------------------------------------------------------------
     def case_status(self, case: str, fr: dict, cs: dict, lease: dict, held: dict) -> str:
         """passed | closed | failing | unverifiable | needs-design (settled) | held | repairing | open."""
+        if case in fr.get('publication_deferred',{}):
+            if case in held:return 'held'
+            if lease.get('state') in ACTIVE or (self.candidates/f'{case}.json').exists():return 'repairing'
+            return 'open'
         if case in (fr.get("passed") or {}):
             return "passed"
         if cs.get("state") == CNR:
@@ -906,7 +911,7 @@ class Pipeline:
     def universe(self, fr: dict) -> list[str]:
         originals = list(fr.get("originals") or [])
         seen = set(originals)
-        return originals + sorted(c for c, l in self.all_leases().items() if l.get("final_pass") and c not in seen)
+        return originals + sorted(({c for c,l in self.all_leases().items() if l.get('final_pass')} | set(fr.get('publication_deferred',{})))-seen)
 
     def start_final_pass(self, originals: list[str]) -> dict:
         fr = {"mode": "rounds", "round": 0, "phase": "fix", "originals": sorted(originals), "passed": {}, "cases": {},
@@ -943,6 +948,7 @@ class Pipeline:
         fr.setdefault("cases", {})[case] = {"verdict": verdict, "build": tip, "run": fr.get("run"), "round": fr.get("round"), "ts": now()}
         fr.setdefault("progress", {})[case] = now()
         if verdict == "passed":
+            fr.get("publication_deferred", {}).pop(case, None)
             fr.setdefault("passed", {})[case] = {"build": tip, "round": fr.get("round")}
             self._unstall(fr, case)
             wj(self.final_file, fr)
@@ -1113,6 +1119,7 @@ class Pipeline:
 
     def fix_wait(self) -> str | None:
         """Why the fix phase cannot hand over to the next sweep yet (None = it can)."""
+        if sweep_boundary.held(self.root):return 'owner publication boundary; all unchecked IDs required next sweep'
         pause = self.paused()
         if pause:
             return f"deliberate pause: {pause.get('why') or 'owner pause'}"
@@ -1244,6 +1251,7 @@ class Pipeline:
     def unclean_reason(self, case: str, fr: dict, st: dict, leases: dict, held: dict) -> str | None:
         """None when the case is settled (or live: the live/gate/held blockers report it), else why the run may not close."""
         cs, lease = st["cases"].get(case, {}), leases.get(case, {})
+        if case in fr.get('publication_deferred',{}):return 'owner publication boundary: required next sweep'
         state, lst = cs.get("state"), lease.get("state")
         if lst in ACTIVE or case in held or (self.candidates / f"{case}.json").exists():
             return None
@@ -1270,7 +1278,7 @@ class Pipeline:
     def unclean_cases(self) -> dict:
         fr, st, leases, held = self.final(), self.recheck(), self.all_leases(), rj(self.held_file, {})
         out = {}
-        for case in sorted(set(st["cases"]) | set(leases)):
+        for case in sorted(set(st["cases"]) | set(leases) | set(fr.get('publication_deferred',{}))):
             why = self.unclean_reason(case, fr, st, leases, held)
             if why:
                 out[case] = why
