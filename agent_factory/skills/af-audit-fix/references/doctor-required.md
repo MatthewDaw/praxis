@@ -218,3 +218,6 @@ An exited OOM browser child is invisible to active-only memory cap samples. Diag
 
 
 Normal native positive output assertions remain positive when a diagnostic global network event overlaps them. Retain the complete source-bound normal report, raw event windows and failed blanket-guard receipt. Do not require a cold repeat solely for zero global events. Quiet attribution is still mandatory when rescuing a FAILED assertion or interpreting a target latency measurement; review timing identities separately. POST_NATIVE_POSITIVE_VETO diagnoses this avoidable post-execution veto from actual live complete reports/case windows and terminal failed wrapper, without rewriting reports, granting a replay or resetting budgets. Generic controls: replay_native_positive_scenarios.sc_post_native_positive_network_veto.
+
+
+Retained checker history (incident195): next-turn strong-role admission also honors prior explicit strong-model grants, actual convergence failure signatures and hands-on release. A convergence marker alone, malformed values or nonfinite numeric fields do not escalate. Record the reason fields in assignments; do not interrupt current claims or replace actual accepted-verdict throughput with model activity. Normal supervisor submissions and independent source-bound harvesting already stream before turn end.
