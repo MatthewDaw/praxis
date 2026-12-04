@@ -928,6 +928,9 @@ class Gate:
         return "infra-parked"
 
     def stream_sweep_admission(self, case):
+        import early_audit
+        if early_audit.work_hold(self.root):
+            return False, "pending final browser owns repair stack", {}
         return sweep_gate.admission(self.p, case, mem_mb=mem_available_mb(), gate_mb=self.cfg["check_mem_mb"],
                                     headroom_mb=self.cfg["stream_sweep_headroom_mb"], landing_tree=self.wt)
 
@@ -1229,6 +1232,9 @@ def main(argv=None) -> int:
     land = sub.add_parser("land")
     land.add_argument("--slot", type=int, default=1)
     land.add_argument("--once")
+    kick = sub.add_parser("kick", help="launch the normal supervised gate only for individually admitted due candidates")
+    kick.add_argument("--slot", type=int, default=1)
+    kick.add_argument("--unit", required=True)
     fl = sub.add_parser("foreign-landings")
     fl.add_argument("--since", required=True)
     rp = sub.add_parser("review-prompt")
@@ -1236,6 +1242,9 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "land":
         print(f"handled {Gate(args.root, slot=args.slot).run_slot(args.once)} candidate(s)")
+    elif args.cmd == "kick":
+        import gate_launcher
+        print(json.dumps(gate_launcher.launch_due(Gate(args.root, slot=args.slot), args.unit)))
     elif args.cmd == "foreign-landings":
         bad = Gate(args.root).foreign_landings(args.since)
         print("\n".join(bad) or "every landing commit came through the gate")

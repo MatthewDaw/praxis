@@ -813,6 +813,9 @@ class Pipeline:
     def writers_allowed(self, mem_available_mb: int, running: int, sweep_running: bool = False) -> int:
         """New writers per wake, reserving warming extra stacks before each writer's projected share.
         A configured streaming sweep permits preparation; stack/owner/disk pauses still hold it."""
+        import early_audit
+        if early_audit.work_hold(self.root):
+            return 0
         w = self.cfg["writers"]
         sweep_running = sweep_running or self.final().get("phase") == "sweep"
         reserve = self.warming_recheck_reserve_mb()

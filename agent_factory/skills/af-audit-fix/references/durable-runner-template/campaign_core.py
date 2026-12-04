@@ -551,7 +551,26 @@ def final_browser_lane_holders(root, state, exact_unit_state):
     """
     import final_browser
     owned = final_browser.protected(root, state, exact_unit_state)
-    return {lane: ["final-browser"] for lane in owned["protected"]}
+    import early_audit
+    early = early_audit.protected(root)
+    out = {lane: ["final-browser"] for lane in owned["protected"]}
+    for lane in early["protected"]:
+        out.setdefault(lane, []).append("early-audit")
+    return out
+
+
+def drive_early_overlap(root, state, *, serialized=False, dry=False):
+    """Call inside the normal driver's existing campaign lock, never a new poller.
+    The host records a diagnostic only when changed is true; no model retry.
+    """
+    if not serialized:
+        raise ValueError("normal campaign serialization required")
+    import early_audit
+    result = early_audit.drive(root, dry=dry, campaign_locked=True)
+    changed = result is not None and state.get("early_overlap") != result
+    if changed:
+        state["early_overlap"] = result
+    return result, changed
 
 
 def _resume_reservations_settled(f: dict) -> bool:
@@ -597,6 +616,7 @@ def resume_checks(f: dict) -> list:
     return [("pause lifted", not f.get("pause_present")),
             ("lane reservations released or verified recovery-owned", _resume_reservations_settled(f)),
             ("final browser lanes settled", not f.get("final_browser_protected") and not f.get("final_browser_errors")),
+            ("early audit ownership known", not f.get("early_audit_errors")),
             ("repair timer enabled and active", bool(f.get("repair_timer_enabled") and f.get("repair_timer_active"))),
             ("AI watcher timer enabled", bool(f.get("watcher_enabled"))),
             ("held failures wait for a sweep on the new tip", all(t == f.get("landing_tip") for t in f.get("held_tips") or [])),

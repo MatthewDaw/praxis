@@ -169,6 +169,7 @@ def sc_final_browser_supervised_orchestration(e):
                                     "turns": [{"outcome": "running", "dir": str(td)}]}}}
     e.core.wj(fp.root / "campaign/state.json", state)
     (td / "specs.txt").write_text("\n".join(files)); e.core.wj(td / "browser-list.json", data)
+    early = e.mod("early_audit")
     real_run, real_protected = subprocess.run, k.protected
     events, mode = [], ["good"]
     def exact(u):
@@ -195,21 +196,25 @@ def sc_final_browser_supervised_orchestration(e):
         else:
             raise AssertionError("unexpected supervisory command")
         return subprocess.CompletedProcess(cmd, 0, "", "")
-    with patch.object(k, "A", fp.root), patch.object(k, "C", fp.root/"campaign"), patch.object(k, "PROJ", ""), \
+    with patch.object(early, "authorization", side_effect=lambda *args: mode[0] == "overlap"), patch.object(k, "A", fp.root), patch.object(k, "C", fp.root/"campaign"), patch.object(k, "PROJ", ""), \
             patch.object(k, "available_memory_mb", return_value=15000), patch.object(k, "unit_state", side_effect=exact), \
             patch.object(k, "protected", side_effect=lambda root, st: real_protected(root, st, exact)), \
-            patch.object(k, "check_cheap"), patch.object(bc, "fingerprint", return_value="fp"), \
+            patch.object(k, "stack_ready", return_value=True), patch.object(k, "check_cheap"), patch.object(bc, "fingerprint", return_value="fp"), \
             patch.object(k.subprocess, "run", side_effect=runner), \
             patch.dict(os.environ, {"DEBT_TURN_DIR": str(td), "DEBT_ITEM": "final-gate"}):
-        for i, value in enumerate(("good", "sha", "fixture", "exit", "partial")):
+        for i, value in enumerate(("good", "overlap", "sha", "fixture", "exit", "partial")):
             mode[0] = value; events.clear()
             (fp.root / "shared/final-browser-leases.json").unlink(missing_ok=True)
             args = argparse.Namespace(tree=str(fp.repo), sha=sha, list=str(td/"browser-list.json"), specs_file=str(td/"specs.txt"),
                                       out=str(td/(value+".json")), step="parallel"+str(i), parent_step="parent")
-            if value == "good":
+            if value == "overlap":
+                e.core.wj(fp.root/"shared/early-audit-overlap.json", {"browser_lanes": list(k.ALLOWED[:2]), "parent_unit": parent})
+            else:
+                (fp.root/"shared/early-audit-overlap.json").unlink(missing_ok=True)
+            if value in ("good", "overlap"):
                 check(k.run(args) == 0, "complete supervised union failed")
                 check(set(json.loads(Path(args.out).read_text())) == set(expected), "success omitted selected identities")
-                check([x[1] for x in events if x[0] == "job"] == list(k.ALLOWED), "independent shard jobs not all submitted")
+                check([x[1] for x in events if x[0] == "job"] == list(k.ALLOWED[:2] if value == "overlap" else k.ALLOWED), "early overlap did not lock exactly two browser lanes or normal shards omitted")
                 check(all(x[2] == str(fp.repo) for x in events if x[0] == "up"), "lanes provisioned another source")
             else:
                 refused(lambda: k.run(args), "failed, foreign or partial child receipt passed")

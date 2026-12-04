@@ -781,6 +781,16 @@ SCENARIOS += _unit_content.SCENARIOS
 _navigation_readiness = load(HERE, "replay_nav_readiness_scenarios")
 SCENARIOS += _navigation_readiness.SCENARIOS
 
+_early_overlap = load(HERE, "replay_early_overlap_scenarios")
+SCENARIOS += _early_overlap.SCENARIOS
+_gate_launcher = load(HERE, "replay_gate_launcher_scenarios")
+SCENARIOS += _gate_launcher.SCENARIOS
+
+_junit_pair = load(HERE, "replay_junit_pair_scenarios")
+SCENARIOS += _junit_pair.SCENARIOS
+_early_integration = load(HERE, "replay_early_integration_scenarios")
+SCENARIOS += _early_integration.SCENARIOS
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])

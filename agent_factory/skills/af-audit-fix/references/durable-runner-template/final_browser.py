@@ -61,7 +61,9 @@ def protected(root, st, state=unit_state):
         if 'unknown' in states: raise ValueError('unit state unknown')
         if all(s=='inactive' for s in states): result['protected'].clear()
         else:
-            if not (root/'shared/deliberate-pause.json').exists(): raise ValueError('audit is not paused')
+            if not (root/'shared/deliberate-pause.json').exists():
+                import early_audit
+                if not early_audit.authorization(root,d['sha'],tree,td): raise ValueError('audit is not paused or sourcebound early overlap authorized')
             import base_cache
             base_cache.candidate_identity(tree,d['sha'])
             branches=[it['branch']]
@@ -165,13 +167,23 @@ def independent_endpoints(config, lanes):
             raise ValueError('lanes share or lack endpoint/database identity')
     return selected
 
+def stack_ready(root,lane,tree,sha):
+    import early_audit
+    cfg=early_audit.config(root);adapter=early_audit._adapter(root,cfg)
+    check=getattr(adapter,'browser_stack_ready',None)
+    if not callable(check) or check(str(lane),Path(tree),sha) is not True:
+        raise ValueError('fully allocated exact-source browser stack/fixture health not ready')
+    return True
+
 def run(a):
     import base_cache,gate_compare
     td=Path(os.environ['DEBT_TURN_DIR']).resolve(); tree=Path(a.tree).resolve()
     if os.environ.get('DEBT_ITEM')!='final-gate': raise ValueError('final-gate only')
     if not re.fullmatch('[a-f0-9]{40}',a.sha): raise ValueError('full frozen commit required')
     base_cache.candidate_identity(tree,a.sha);check_cheap(tree,td)
-    if not (A/'shared/deliberate-pause.json').exists(): raise ValueError('audit must remain paused')
+    import early_audit
+    overlap=early_audit.authorization(A,a.sha,tree,td)
+    if not (A/'shared/deliberate-pause.json').exists() and not overlap: raise ValueError('audit must remain paused or sourcebound overlap authorized')
     files=Path(a.specs_file).read_text().splitlines()
     if len(files)!=len(set(files)) or not files: raise ValueError('duplicate/empty file selection')
     if any(not f.startswith(SPEC_ROOT) or '..' in Path(f).parts or not (tree/PROJ/f).is_file() for f in files): raise ValueError('select existing exact spec files')
@@ -188,14 +200,18 @@ def run(a):
     if r.returncode or census(json.loads(fresh.read_text()),tree/PROJ)!=expected: raise ValueError('fresh list differs or failed')
     mem=available_memory_mb()
     if mem<6500: raise ValueError('insufficient memory for an independent final stack')
-    count=min(len(ALLOWED),1+(mem-6500)//2200)
+    count=min(2 if overlap else len(ALLOWED),1+(mem-6500)//2200)
+    if overlap and count!=2: raise ValueError('early overlap requires two admitted independent browser lanes')
+    if overlap and early_audit.read(A/'shared/early-audit-overlap.json')['browser_lanes']!=list(ALLOWED[:2]): raise ValueError('configured early/browser lanes differ')
     lanes=list(ALLOWED[:count]); assigned,weights=shards(expected,files,lanes)
     reservation=json.loads((A/'shared/lane-reservations.json').read_text())['lanes']
     if not set(lanes)<=set(reservation): raise ValueError('selected lanes not campaign reserved')
     configs=independent_endpoints(json.loads(Path(os.environ.get('FINAL_BROWSER_LANE_CONFIG',str(A/'config/final-browser.json'))).read_text()),lanes)
     parent=JOB_PREFIX+a.parent_step+'.service'
+    if overlap and early_audit.read(A/'shared/early-audit-overlap.json')['parent_unit']!=parent: raise ValueError('early overlap final parent mismatch')
     units={n:JOB_PREFIX+a.step+'-lane'+n+'.service' for n in lanes}
     lease={'owner':'final-gate','sha':a.sha,'tree':str(tree),'turn_dir':str(td),'parent_unit':parent,'lanes':units}
+    if overlap: lease['readiness']={n:str(run_dir/('lane'+n+'-ready.json')) for n in lanes}
     with lease_lock():
         old=protected(A,json.loads((C/'state.json').read_text()))
         if old['protected'] or old['errors']: raise ValueError('existing final lane ownership must settle first')
@@ -208,6 +224,9 @@ def run(a):
     for n in lanes:
         base_cache.candidate_identity(tree,a.sha); check_cheap(tree,td)
         subprocess.run(['bash',str(C/'lane.sh'),'up',n,str(tree)],check=True,timeout=1800)
+        if overlap:
+            stack_ready(A,n,tree,a.sha)
+            atomic(lease['readiness'][n],dict(sha=a.sha,tree=str(tree),lane=n,parent_unit=parent,unit=units[n],prepared_ts=time.time(),ready=True))
         spec=run_dir/('lane'+n+'.json');atomic(spec,assigned[n])
         script=run_dir/('lane'+n+'.sh')
         script.write_text('#!/bin/bash\nset -euo pipefail\ntrap '+shlex.quote('bash '+shlex.quote(str(C/'lane.sh'))+' down '+n)+' EXIT\nexec_args=()\npython3 '+shlex.quote(str(C/'final_browser.py'))+' shard --tree '+shlex.quote(str(tree))+' --sha '+a.sha+' --lane '+n+' --specs-file '+shlex.quote(str(spec))+' --out '+shlex.quote(str(run_dir/('lane'+n+'-results.json')))+'\n')

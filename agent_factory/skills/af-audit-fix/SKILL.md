@@ -69,6 +69,8 @@ the units (`install-units.sh`), together with `debt.json` (debt guards) and `gat
 change is installed by `deploy-kit.sh <staging> <root>`: replay-test on the staging copy (every reusable piece runs
 there against a fake project), a verified backup and an ops-notes undo line.
 
+An explicitly owner-authorized merge-first overlap may publish a clean exact snapshot after actual compiler, unit and static gates, while its full final browser gate remains a required source-bound pending obligation. Use the configured `early_audit.py` adapter and normal publication locks/CAS/attached-worktree transaction; a serialized normal campaign tick may release only the independently selected audit lane after both browser stacks have exact-source readiness receipts, live fixture/health proof, registered parent/shard ownership and normal memory floors. Keep the repair-stack writer/gate hold until its browser lease retires. Missing configuration, stale source, unknown ownership or deliberate pause holds admission. Full final evidence, every required consolidation row, normal publication checks and final re-verification remain mandatory before completion; early publication never marks the final gate passed. See [debt-campaign.md](references/debt-campaign.md).
+
 ## Doctor (required for every unattended run)
 
 Every unattended run installs and enables the doctor by default: one top-tier AI fixer that asks three questions every run (is it
