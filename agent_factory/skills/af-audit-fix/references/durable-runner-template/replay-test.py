@@ -756,6 +756,9 @@ SCENARIOS += _engine_worktrees.SCENARIOS
 # Frozen-tip repair preparation with projected extra-stack memory admission.
 _sweep_concurrency = load(HERE, "replay_sweep_concurrency_scenarios")
 SCENARIOS += _sweep_concurrency.SCENARIOS
+# Registered independent-helper receipt objects normalize into canonical gate waits.
+_wait_normalization = load(HERE, "replay_wait_normalization_scenarios")
+SCENARIOS += _wait_normalization.SCENARIOS
 
 
 def main() -> int:

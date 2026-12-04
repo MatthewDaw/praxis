@@ -132,3 +132,11 @@ Do not serialize repair preparation behind the last sweep window when memory per
 `stream_sweep_failures` for the generic runner; publish only healthy-window verdicts, preserve the frozen landing tip and every
 owner pause, and reserve projected memory for extra stacks before admitting either stacks or writers. The generic template
 already carries passes without an automatic resample marker; affected neighbors still run. See [final-pass-and-close.md](final-pass-and-close.md).
+
+## Registered helper waits (row 173)
+
+An independent helper's `live_jobs` receipt objects must normalize to canonical exact `wait_for_jobs` units before model
+continuation admission. Use the generic `campaign_core.normalize_wait_checkpoint` seam: retain active/unknown ownership,
+validate registered source/turn identity, keep source drift blocked, preserve the original checkpoint by hash and wake only
+on changed observations. Definite job exit ends a model wait, never proves a gate passed or a required family complete.
+See [debt-campaign.md](debt-campaign.md).

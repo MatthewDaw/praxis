@@ -335,3 +335,24 @@ npm prefix/global modes keep their requested semantics, and a missing manifest r
 Audit preparation may run during the resumed frozen sweep (`pipeline.json` `stream_sweep_failures: true`), with landing gates
 held until its fix phase. Extra recheck starts and writer admission both account for warming-stack projections; see
 [final-pass-and-close.md](final-pass-and-close.md). Owner pauses, recovery lane reservations and job ownership remain binding.
+
+## Independent helper checkpoint ingestion (row 173)
+
+A helper may checkpoint exact unit strings in `wait_for_jobs` or `live_job_units`, or registered receipt objects in
+`live_jobs`. Before continuation admission, use `campaign_core.normalize_wait(checkpoint, registered_receipts,
+exact_unit_state, job_prefix=..., candidate_sha=..., source_dirty=False, previous_state=...)`. The driver supplies receipt
+rows only after validating their retained paths and owning turn, and supplies an authoritative exact unit census with
+`active`, `inactive` or `unknown` values. Prefix matching uses a component boundary so another item's jobs cannot be adopted.
+Registered expected candidate SHAs and copied turn/source identities must match; missing observations remain unknown.
+
+The canonical `checkpoint.wait_for_jobs` retains active and unknown units. Only definite inactive exits clear a wait; unknown
+registration/source, dirty source and source drift retain ownership and forbid continuation. Source drift never relabels the
+retained candidate. `may_continue` permits only the ordinary driver's model continuation, never integration or landing. The
+normalizer never infers a gate pass, completes required queue rows, resets correction/replay budgets or starts a helper.
+A stale `ready` marker cannot bypass jobs still present in the gate wait.
+
+For file ingestion, `normalize_wait_checkpoint(path, ...)` retains the original exact bytes under
+`normalizer-evidence/checkpoint-<sha256>.json`, fsyncs that evidence before atomic checkpoint replacement, and changes only
+`wait_for_jobs`. The caller holds its normal driver serialization; concurrent checkpoint changes refuse install. The returned
+`state` is a stable observation snapshot; save it and feed it back as `previous_state`. Wake the normal serialized driver only
+when `wake_driver` is true. A separate heartbeat may advance without a state-change wake; no project-specific daemon is needed.

@@ -72,6 +72,7 @@ from __future__ import annotations
 import collections
 import copy
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -821,10 +822,128 @@ def capped_gate_recovery(item: dict, last_turn: dict, live_units: list, branch_t
     return bool(last_turn.get("capped") and live_units and branch_tip)
 
 
+
+def normalize_wait(checkpoint: dict, registered_receipts: list, exact_unit_state: dict, *, job_prefix: str,
+                   candidate_sha: str | None, source_dirty, previous_state=None) -> dict:
+    """Normalize supervised helper checkpoints without changing source, budgets or gate verdicts.
+
+    Drivers validate receipt paths/turn ownership and query exact unit identities before calling.
+    State values are active/inactive/unknown; absent or ambiguous observations remain unknown.
+    Only definite inactive ends a model wait. A return with errors/drift is never continuation admission.
+    """
+    if (not isinstance(checkpoint, dict) or not isinstance(registered_receipts, list)
+            or not isinstance(exact_unit_state, dict) or not isinstance(job_prefix, str) or not job_prefix):
+        raise ValueError("unknown helper checkpoint/receipt census")
+    prefix = job_prefix.rstrip("-")
+    owned = lambda unit: unit == prefix or unit.startswith(prefix + "-")
+    registry, declarations, errors, drift = {}, {}, [], []
+    for receipt in registered_receipts:
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("unit"), str) or not receipt["unit"]:
+            raise ValueError("malformed registered job receipt")
+        unit = receipt["unit"]
+        if not owned(unit):
+            raise ValueError("registered job receipt belongs to another owner")
+        if unit in registry and registry[unit] != receipt:
+            raise ValueError("ambiguous registered job identity")
+        registry[unit] = receipt
+    for key in ("wait_for_jobs", "live_job_units", "live_jobs"):
+        values = checkpoint.get(key, [])
+        if not isinstance(values, list):
+            raise ValueError("malformed helper wait schema")
+        for value in values:
+            unit = value if isinstance(value, str) else value.get("unit") if isinstance(value, dict) else None
+            if not isinstance(unit, str) or not unit:
+                raise ValueError("malformed helper job identity")
+            declarations.setdefault(unit, []).append(value)
+    if source_dirty is not False:
+        errors.append("source cleanliness unknown or dirty; ownership retained")
+    wait, observed = [], {}
+    for unit in sorted(set(registry) | set(declarations)):
+        state = exact_unit_state.get(unit, "unknown")
+        state = state if state in ("active", "inactive", "unknown") else "unknown"
+        observed[unit] = state
+        receipt = registry.get(unit)
+        if not owned(unit) or receipt is None:
+            errors.append(f"job lacks exact registered ownership: {unit}")
+        expected = receipt.get("expected_candidate_sha") if receipt else None
+        for value in declarations.get(unit, []):
+            if isinstance(value, dict):
+                claimed = value.get("expected_candidate_sha")
+                if claimed and expected and claimed != expected:
+                    errors.append(f"checkpoint/registered source identity differs: {unit}")
+                expected = claimed or expected
+                if receipt and value.get("turn_dir") and value["turn_dir"] != receipt.get("turn_dir"):
+                    errors.append(f"checkpoint/registered turn identity differs: {unit}")
+        if receipt and not expected:
+            errors.append(f"job source identity unknown: {unit}")
+        if expected and expected != candidate_sha:
+            drift.append({"unit": unit, "expected": expected, "actual": candidate_sha, "ownership_retained": True})
+        if state != "inactive":
+            wait.append(unit)
+    normalized = copy.deepcopy(checkpoint)
+    normalized["wait_for_jobs"] = list(wait)
+    state = {"wait_for_jobs": wait, "observed_jobs": observed, "source_drift": drift, "errors": errors,
+             "family": checkpoint.get("current_family"), "status": checkpoint.get("status")}
+    return {"checkpoint": normalized, "original_checkpoint": copy.deepcopy(checkpoint), "state": state,
+            "changed": normalized != checkpoint, "wake_driver": state != previous_state,
+            "may_continue": not wait and not drift and not errors, "ownership_retained": bool(wait or drift or errors),
+            "pass_inferred": False, "queue_completed": False}
+
+
+def normalize_wait_checkpoint(path, registered_receipts, exact_unit_state, **facts) -> dict:
+    """Checkpoint ingestion seam: preserve exact original bytes by hash before canonical wait normalization.
+    The caller owns its driver's normal serialization; this helper never launches models/jobs or changes queue state.
+    """
+    path = Path(path)
+    with path.with_name(path.name + ".normalizer.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        before = path.read_bytes()
+        result = normalize_wait(json.loads(before), registered_receipts, exact_unit_state, **facts)
+        if not result["changed"]:
+            return result
+        history = path.parent / "normalizer-evidence"
+        history.mkdir(exist_ok=True)
+        evidence = history / ("checkpoint-" + hashlib.sha256(before).hexdigest() + ".json")
+        if evidence.exists():
+            if evidence.read_bytes() != before:
+                raise ValueError("original checkpoint evidence mismatch")
+        else:
+            with evidence.open("xb") as saved:
+                saved.write(before)
+                saved.flush()
+                os.fsync(saved.fileno())
+        with evidence.open("rb") as saved:
+            os.fsync(saved.fileno())
+        def sync_directory(directory):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        sync_directory(history)
+        sync_directory(path.parent)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".checkpoint-normalizer-", delete=False) as out:
+                tmp = Path(out.name)
+                json.dump(result["checkpoint"], out, sort_keys=True, indent=1)
+                out.flush()
+                os.fsync(out.fileno())
+            if path.read_bytes() != before:
+                raise ValueError("checkpoint changed during normalization; retry")
+            os.replace(tmp, path)
+            sync_directory(path.parent)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+        result["original_checkpoint_evidence"] = str(evidence)
+        return result
+
+
 def gate_wait_state(wait: dict, live_units: list, now: float) -> str:
     """'keep' while the registered jobs still run inside the wait's deadline (ownership retained, model not polling), else 'ready' (the jobs exited), or 'timeout' (the deadline
     passed with jobs live: a model may diagnose a lost receipt, still never marks a gate passed)."""
-    if wait.get("ready"):
+    if wait.get("ready") and not live_units:
         return "ready"
     if live_units and now < wait["deadline"]:
         return "keep"

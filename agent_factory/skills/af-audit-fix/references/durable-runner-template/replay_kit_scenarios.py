@@ -1067,7 +1067,7 @@ def sc_campaign_parallel_run_lessons(e):
           "capped_gate_recovery policy")
     w = {"deadline": 100}
     check([k.gate_wait_state(w, ["j"], 50), k.gate_wait_state(w, ["j"], 150), k.gate_wait_state(w, [], 50), k.gate_wait_state({"ready": True, "deadline": 1}, ["j"], 0)]
-          == ["keep", "timeout", "ready", "ready"], "gate wait states")
+          == ["keep", "timeout", "ready", "keep"], "gate wait states: live jobs override a stale ready marker")
     # npm project cwd: resolved before execution; none or several is a setup error before a compiler starts
     go = e.mod("gate_order")
     root = Path(tempfile.mkdtemp(prefix="cwd-", dir=e.tmp))
